@@ -113,6 +113,8 @@ jobs:
         uses: pdarbare/edh-platform-github-action-template/.github/actions/sonar-scan@refactor/unified-dbx-cicd
         with:
           sonar_token: ${{ secrets.EDH_SONAR_TOKEN }}
+          sonar_host_url: ${{ vars.SONAR_HOST_URL || 'https://sonar.qualcomm.com' }}
+          sonar_organization: ${{ vars.SONAR_ORGANIZATION }}
 
       - name: Framework Build
         if: |
