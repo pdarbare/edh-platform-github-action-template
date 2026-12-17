@@ -171,27 +171,6 @@ git push -u origin feature/update-hello-job
 
 6. To publish and deploy through the normal promotion path, merge to `develop`. That build publishes the bundle and auto-deploys to DEV.
 
-### 4. Try the same flow in this repository
-
-This repo already has a sample job at [`examples/e2e-sample/resources/hello_job.yml`](examples/e2e-sample/resources/hello_job.yml).
-
-1. Change one line in that file:
-
-```yaml
-      name: edh_dbx_e2e_hello_v2
-```
-
-2. Commit and push the branch.
-
-3. The push starts:
-
-- **E2E Sample Sonar** — scans the sample in SonarQube Cloud
-- **E2E Sample Deploy** — deploys the sample job to Databricks
-
-4. Confirm the new job name in Databricks: `[dev <user>] edh_dbx_e2e_hello_v2`
-
-These sample workflows need repository secrets `DATABRICKS_HOST`, `DATABRICKS_TOKEN`, and `SONAR_TOKEN`.
-
 ## What runs on each branch
 
 | Branch | What happens |
