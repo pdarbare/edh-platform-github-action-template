@@ -46,8 +46,6 @@ Shared composite actions live under `.github/actions/`:
 
 Keep calling the wrapper filenames from application repos. Do not call `dbx-build-pipeline.yml` or `dbx-deploy-pipeline.yml` directly.
 
-A sample bundle for local and personal GitHub testing lives in [`examples/e2e-sample`](examples/e2e-sample). Use the **E2E Sample Deploy** and **E2E Sample Sonar** workflows on this repository. Do not create a second GitHub repo for that sample.
-
 ## Trigger CI/CD from an application repo
 
 Create two caller files in the application repository.
