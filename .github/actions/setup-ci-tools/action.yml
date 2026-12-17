@@ -1,0 +1,9 @@
+name: Setup CI tools
+description: Install Terraform, Databricks CLI, and Python quality packages when the runner image does not already provide them.
+
+runs:
+  using: composite
+  steps:
+    - name: Install missing CI tools
+      shell: bash
+      run: bash "${GITHUB_ACTION_PATH}/setup.sh"

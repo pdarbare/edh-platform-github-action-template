@@ -61,7 +61,7 @@ env:
 jobs:
   prepare:
     name: Prepare -> ${{ inputs.target_env }}
-    runs-on: ${{ inputs.target_env }}-${{ inputs.runner }}
+    runs-on: ${{ inputs.runner == 'ubuntu-latest' && 'ubuntu-latest' || format('{0}-{1}', inputs.target_env, inputs.runner) }}
     timeout-minutes: 45
     environment:
       name: ${{ inputs.target_env }}
@@ -69,6 +69,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Setup CI tools
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/setup-ci-tools@refactor/unified-dbx-cicd
 
       # 1. Resolve version and run checks 1 to 3
       - name: Resolve app_source and deploy version
@@ -123,6 +126,7 @@ jobs:
           DATABRICKS_CLIENT_SECRET: ${{ secrets[format('EDH_DBXWF_{0}_{1}_CLIENT_SECRET', steps.databricks_context.outputs.domain_upper, steps.databricks_context.outputs.env_upper)] }}
 
       - name: Configure AWS Credentials via Role Chaining
+        if: secrets.EDH_ARTIFACT_AWS_DENG_ROLE_ARN != ''
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.EDH_ARTIFACT_AWS_DENG_ROLE_ARN }}
@@ -180,7 +184,7 @@ jobs:
   await-approval:
     name: Await Approval -> ${{ inputs.target_env }}
     needs: prepare
-    runs-on: ${{ inputs.target_env }}-${{ inputs.runner }}
+    runs-on: ${{ inputs.runner == 'ubuntu-latest' && 'ubuntu-latest' || format('{0}-{1}', inputs.target_env, inputs.runner) }}
     timeout-minutes: 5
     if: inputs.target_env == 'prd'
     environment:
@@ -195,7 +199,7 @@ jobs:
   deploy:
     name: Deploy -> ${{ inputs.target_env }}
     needs: [prepare, await-approval]
-    runs-on: ${{ inputs.target_env }}-${{ inputs.runner }}
+    runs-on: ${{ inputs.runner == 'ubuntu-latest' && 'ubuntu-latest' || format('{0}-{1}', inputs.target_env, inputs.runner) }}
     timeout-minutes: 45
     if: |
       always() &&
@@ -207,6 +211,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Setup CI tools
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/setup-ci-tools@refactor/unified-dbx-cicd
 
       - name: Check for parallel deployments
         if: inputs.dry_run != 'true'
@@ -248,6 +255,7 @@ jobs:
           DATABRICKS_CLIENT_SECRET: ${{ secrets[format('EDH_DBXWF_{0}_{1}_CLIENT_SECRET', steps.databricks_context.outputs.domain_upper, steps.databricks_context.outputs.env_upper)] }}
 
       - name: Configure AWS Credentials via Role Chaining
+        if: secrets.EDH_ARTIFACT_AWS_DENG_ROLE_ARN != ''
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.EDH_ARTIFACT_AWS_DENG_ROLE_ARN }}

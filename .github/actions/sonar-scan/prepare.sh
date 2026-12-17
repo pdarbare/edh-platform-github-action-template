@@ -1,6 +1,10 @@
 set -euo pipefail
+SONAR_ORG_QS=""
+if [ -n "${SONAR_ORGANIZATION:-}" ]; then
+  SONAR_ORG_QS="?organization=${SONAR_ORGANIZATION}"
+fi
 if ! SONAR_SERVER_VERSION=$(curl -fsSL --connect-timeout 5 --max-time 8 \
-    "${SONAR_HOST_URL}/api/server/version" \
+    "${SONAR_HOST_URL}/api/server/version${SONAR_ORG_QS}" \
     -H "Authorization: Bearer ${SONAR_TOKEN}" 2>/dev/null); then
   echo "WARNING: Cannot reach SonarQube at ${SONAR_HOST_URL} -- skipping scan."
   echo "reachable=false"      >> "$GITHUB_OUTPUT"
@@ -32,7 +36,11 @@ echo "server_version=${SONAR_SERVER_VERSION}" >> "$GITHUB_OUTPUT"
 GIT_REMOTE_URL=$(git config --get remote.origin.url)
 SONAR_PROJECT_NAME=$(basename "$GIT_REMOTE_URL" .git)
 ORG_NAME=$(basename "$(dirname "$GIT_REMOTE_URL")")
-SONAR_PROJECT_KEY="${ORG_NAME}_${SONAR_PROJECT_NAME}"
+if [ -n "${SONAR_ORGANIZATION:-}" ]; then
+  SONAR_PROJECT_KEY="${SONAR_ORGANIZATION}_${SONAR_PROJECT_NAME}"
+else
+  SONAR_PROJECT_KEY="${ORG_NAME}_${SONAR_PROJECT_NAME}"
+fi
 
 echo "sonarProjectKey : $SONAR_PROJECT_KEY"
 echo "sonarProjectName: $SONAR_PROJECT_NAME"
@@ -59,11 +67,16 @@ if [ -f "sonar-issues.json" ]; then
   echo "sonar-issues.json found -- including externalIssuesReportPaths"
   EXTERNAL_ISSUES_LINE="sonar.externalIssuesReportPaths=sonar-issues.json"
 fi
+ORGANIZATION_LINE=""
+if [ -n "${SONAR_ORGANIZATION:-}" ]; then
+  ORGANIZATION_LINE="sonar.organization=${SONAR_ORGANIZATION}"
+fi
 cat > sonar-project.properties <<EOF
 sonar.projectKey=${SONAR_PROJECT_KEY}
 sonar.projectName=${SONAR_PROJECT_NAME}
 sonar.projectVersion=${APP_VERSION}
 sonar.host.url=${SONAR_HOST_URL}
+${ORGANIZATION_LINE}
 sonar.sources=src,resources
 sonar.inclusions=**/*.py,**/*.ipynb,**/*.yaml,**/*.yml,**/*.sql
 sonar.exclusions=**/tests/**,**/__pycache__/**,**/.pytest_cache/**,**/*.lock.yml,**/generated/**,**/vendor/**

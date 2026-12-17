@@ -8,7 +8,11 @@ else
   GIT_REMOTE_URL=$(git config --get remote.origin.url)
   SONAR_PROJECT_NAME=$(basename "$GIT_REMOTE_URL" .git)
   ORG_NAME=$(basename "$(dirname "$GIT_REMOTE_URL")")
-  SONAR_PROJECT_KEY="${ORG_NAME}_${SONAR_PROJECT_NAME}"
+  if [ -n "${SONAR_ORGANIZATION:-}" ]; then
+    SONAR_PROJECT_KEY="${SONAR_ORGANIZATION}_${SONAR_PROJECT_NAME}"
+  else
+    SONAR_PROJECT_KEY="${ORG_NAME}_${SONAR_PROJECT_NAME}"
+  fi
   echo "  Derived SONAR_PROJECT_KEY : $SONAR_PROJECT_KEY"
 fi
 
@@ -48,6 +52,11 @@ else
   echo "  [WARNING]  .scannerwork/report-task.txt not found."
 fi
 
+ORG_QUERY=""
+if [ -n "${SONAR_ORGANIZATION:-}" ]; then
+  ORG_QUERY="&organization=${SONAR_ORGANIZATION}"
+fi
+
 # -- Poll CE task until SUCCESS or FAILED --------------------------
 if [ -n "$TASK_ID" ]; then
   echo ""
@@ -55,7 +64,7 @@ if [ -n "$TASK_ID" ]; then
   for i in $(seq 1 $MAX_RETRIES); do
     TASK_RESPONSE=$(curl -fsSL \
       -H "Authorization: Bearer ${SONAR_TOKEN}" \
-      "${SONAR_HOST_URL}/api/ce/task?id=${TASK_ID}" 2>/dev/null || echo '{}')
+      "${SONAR_HOST_URL}/api/ce/task?id=${TASK_ID}${ORG_QUERY}" 2>/dev/null || echo '{}')
 
     TASK_STATUS=$(echo "$TASK_RESPONSE" | jq -r '.task.status // "UNKNOWN"' 2>/dev/null || echo "UNKNOWN")
     echo "  [Poll $i/$MAX_RETRIES] Task status: $TASK_STATUS"
@@ -80,11 +89,11 @@ fi
 echo ""
 if [[ "${EVENT_NAME}" == "pull_request" ]]; then
   PR_NUMBER="${PR_NUMBER}"
-  API_URL="${SONAR_HOST_URL}/api/qualitygates/project_status?projectKey=${SONAR_PROJECT_KEY}&pullRequest=${PR_NUMBER}"
+  API_URL="${SONAR_HOST_URL}/api/qualitygates/project_status?projectKey=${SONAR_PROJECT_KEY}&pullRequest=${PR_NUMBER}${ORG_QUERY}"
   echo "  API mode : Pull Request (#${PR_NUMBER})"
 else
   BRANCH_ENCODED=$(echo "$BRANCH_NAME" | sed 's|/|%2F|g')
-  API_URL="${SONAR_HOST_URL}/api/qualitygates/project_status?projectKey=${SONAR_PROJECT_KEY}&branch=${BRANCH_ENCODED}"
+  API_URL="${SONAR_HOST_URL}/api/qualitygates/project_status?projectKey=${SONAR_PROJECT_KEY}&branch=${BRANCH_ENCODED}${ORG_QUERY}"
   echo "  API mode : Branch ($BRANCH_NAME)"
 fi
 
