@@ -2,6 +2,11 @@ name: E2E Sample Sonar
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - 'examples/e2e-sample/**'
+      - '.github/workflows/e2e-sample-sonar.yml'
+      - 'examples/e2e-sample/sonar-project.properties'
 
 jobs:
   sonar:

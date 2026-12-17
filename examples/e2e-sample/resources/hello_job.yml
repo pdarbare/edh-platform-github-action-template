@@ -1,7 +1,7 @@
 resources:
   jobs:
     edh_dbx_e2e_hello:
-      name: edh_dbx_e2e_hello
+      name: edh_dbx_e2e_hello_v2
       tasks:
         - task_key: hello
           notebook_task:

@@ -2,6 +2,10 @@ name: E2E Sample Deploy
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - 'examples/e2e-sample/**'
+      - '.github/workflows/e2e-sample-deploy.yml'
 
 jobs:
   deploy:
