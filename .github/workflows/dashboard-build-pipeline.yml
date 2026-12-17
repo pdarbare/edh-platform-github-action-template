@@ -25,6 +25,11 @@ on:
         default: 'false'
         type: choice
         options: ['false', 'true']
+      artifact_store_bucket:
+        description: 'S3 bucket for published DAB artifacts'
+        required: false
+        default: ''
+        type: string
 
   workflow_call:
     inputs:
@@ -48,6 +53,10 @@ on:
         required: false
         type: boolean
         default: false
+      artifact_store_bucket:
+        required: false
+        type: string
+        default: ''
     outputs:
       app_version:
         description: Application version from application.properties
@@ -72,4 +81,5 @@ jobs:
       caller_event_name: ${{ inputs.caller_event_name != '' && inputs.caller_event_name || github.event_name }}
       sonar_only: ${{ format('{0}', inputs.sonar_only) }}
       liquibase_action: skip
+      artifact_store_bucket: ${{ inputs.artifact_store_bucket }}
     secrets: inherit

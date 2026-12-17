@@ -43,6 +43,10 @@ on:
         required: false
         type: string
         default: ''
+      artifact_store_bucket:
+        required: false
+        type: string
+        default: ''
     outputs:
       app_version:
         description: Application version from application.properties
@@ -53,7 +57,7 @@ on:
 
 env:
   AWS_DEFAULT_REGION: us-west-2
-  ARTIFACT_STORE_BUCKET: ${{ vars.ARTIFACT_STORE_BUCKET != '' && vars.ARTIFACT_STORE_BUCKET || 'edh-platform-dev-us-west-2-databricks-artifact-store' }}
+  ARTIFACT_STORE_BUCKET: ${{ inputs.artifact_store_bucket || vars.ARTIFACT_STORE_BUCKET || 'edh-platform-dev-us-west-2-databricks-artifact-store' }}
   DESTROY_ONLY: ${{ format('{0}', inputs.destroy_dab) == 'true' }}
 
 permissions:
@@ -320,6 +324,7 @@ jobs:
       dry_run:          'false'
       debug_mode:       'false'
       dab_force_deploy: 'false'
+      artifact_store_bucket: ${{ inputs.artifact_store_bucket }}
     secrets: inherit
 
   trigger-deploy-tst:
@@ -343,6 +348,7 @@ jobs:
       dry_run:          'false'
       debug_mode:       'false'
       dab_force_deploy: 'false'
+      artifact_store_bucket: ${{ inputs.artifact_store_bucket }}
     secrets: inherit
 
   trigger-deploy-stg:
@@ -367,6 +373,7 @@ jobs:
       dry_run:          'false'
       debug_mode:       'false'
       dab_force_deploy: 'false'
+      artifact_store_bucket: ${{ inputs.artifact_store_bucket }}
     secrets: inherit
 
   trigger-deploy-prd:
@@ -390,4 +397,5 @@ jobs:
       dry_run:          'false'
       debug_mode:       'false'
       dab_force_deploy: 'false'
+      artifact_store_bucket: ${{ inputs.artifact_store_bucket }}
     secrets: inherit

@@ -41,6 +41,11 @@ on:
         default: 'false'
         type: choice
         options: ['false', 'true']
+      artifact_store_bucket:
+        description: 'S3 bucket for published DAB artifacts'
+        required: false
+        default: ''
+        type: string
 
   workflow_call:
     inputs:
@@ -71,6 +76,10 @@ on:
         required: false
         type: string
         default: 'false'
+      artifact_store_bucket:
+        required: false
+        type: string
+        default: ''
 
 permissions:
   id-token: write
@@ -90,4 +99,5 @@ jobs:
       debug_mode: ${{ inputs.debug_mode }}
       dab_force_deploy: ${{ inputs.dab_force_deploy }}
       liquibase_action: skip
+      artifact_store_bucket: ${{ inputs.artifact_store_bucket }}
     secrets: inherit
