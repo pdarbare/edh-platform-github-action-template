@@ -1,0 +1,13 @@
+name: PR Merge Policy
+description: Enforce allowed source branches for PRs into main, develop, and release/*.
+runs:
+  using: composite
+  steps:
+    - name: PR merge policy check
+      shell: bash
+      env:
+        PR_HEAD: ${{ github.head_ref }}
+        PR_BASE: ${{ github.base_ref }}
+      run: |
+        # keep original script but read HEAD/BASE from env if present
+        bash "${GITHUB_ACTION_PATH}/policy.sh"

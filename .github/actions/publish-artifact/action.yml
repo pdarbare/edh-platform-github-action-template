@@ -1,0 +1,44 @@
+name: Publish Artifact
+description: Zip the DAB, publish it to S3, and create the release tag.
+inputs:
+  mode:
+    required: true
+    description: build, publish, tag, or framework
+  app_tag:
+    required: false
+    default: ''
+  artifact_tag:
+    required: false
+    default: ''
+  app_version:
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Build Artifacts
+      if: inputs.mode == 'build'
+      shell: bash
+      run: bash "${GITHUB_ACTION_PATH}/build.sh"
+    - name: Publish Artifacts
+      if: inputs.mode == 'publish'
+      shell: bash
+      env:
+        ARTIFACT_STORE_BUCKET: edh-platform-dev-us-west-2-databricks-artifact-store
+        AWS_REGION: us-west-2
+        ARTIFACT_TAG: ${{ inputs.artifact_tag }}
+      run: bash "${GITHUB_ACTION_PATH}/publish.sh"
+    - name: Version Code
+      if: inputs.mode == 'tag'
+      shell: bash
+      env:
+        APP_TAG: ${{ inputs.app_tag }}
+        ARTIFACT_TAG: ${{ inputs.artifact_tag }}
+      run: bash "${GITHUB_ACTION_PATH}/tag.sh"
+    - name: Publish framework wheel, notebooks and smoke test DAB
+      if: inputs.mode == 'framework'
+      shell: bash
+      env:
+        BUCKET_NAME: ${{ env.ARTIFACT_STORE_BUCKET }}
+        APP_VERSION: ${{ inputs.app_version }}
+      run: bash "${GITHUB_ACTION_PATH}/framework-publish.sh"

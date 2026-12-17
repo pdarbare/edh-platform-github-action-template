@@ -1,0 +1,102 @@
+name: Deploy DAB
+description: Checkout the release tag, retrieve the bundle, patch placeholders, clear stale locks, and deploy.
+inputs:
+  mode:
+    required: true
+    description: checkout, retrieve, requirements, framework, validate, patch, lock, parallel, deploy, approval
+  asset_type:
+    required: false
+    default: dashboard
+  target_env:
+    required: false
+    default: dev
+  dry_run:
+    required: false
+    default: 'false'
+  debug_mode:
+    required: false
+    default: 'false'
+  dab_force_deploy:
+    required: false
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - name: Checkout tag
+      if: inputs.mode == 'checkout'
+      shell: bash
+      run: bash "${GITHUB_ACTION_PATH}/checkout-tag.sh"
+
+    - name: Retrieve Databricks Asset Bundle from S3
+      if: inputs.mode == 'retrieve'
+      shell: bash
+      run: bash "${GITHUB_ACTION_PATH}/retrieve-bundle.sh"
+
+    - name: Download requirements
+      if: inputs.mode == 'requirements'
+      shell: bash
+      run: bash "${GITHUB_ACTION_PATH}/download-requirements.sh"
+
+    - name: Export framework version from requirements.json
+      if: inputs.mode == 'framework'
+      shell: bash
+      run: bash "${GITHUB_ACTION_PATH}/export-framework-version.sh"
+
+    - name: Databricks bundle validate and summary
+      if: inputs.mode == 'validate'
+      shell: bash
+      env:
+        TARGET_ENV: ${{ inputs.target_env }}
+      run: bash "${GITHUB_ACTION_PATH}/validate-plan.sh"
+
+    - name: Patch databricks.yml placeholders
+      if: inputs.mode == 'patch'
+      shell: bash
+      run: bash "${GITHUB_ACTION_PATH}/patch.sh"
+
+    - name: Clear stale deploy lock
+      if: inputs.mode == 'lock'
+      shell: bash
+      env:
+        TARGET_ENV: ${{ inputs.target_env }}
+        DRY_RUN: ${{ inputs.dry_run }}
+        LOCK_MAX_AGE_SEC: '360'
+      run: bash "${GITHUB_ACTION_PATH}/clear-lock.sh"
+
+    - name: Check for parallel deployments
+      if: inputs.mode == 'parallel'
+      shell: bash
+      env:
+        TARGET_ENV: ${{ inputs.target_env }}
+        GH_TOKEN: ${{ github.token }}
+        PARALLEL_WAIT_MAX_SEC: '1200'
+        PARALLEL_POLL_SEC: '30'
+      run: bash "${GITHUB_ACTION_PATH}/parallel.sh"
+
+    - name: Deploy Databricks Asset Bundle
+      if: inputs.mode == 'deploy' && inputs.asset_type != 'app'
+      shell: bash
+      env:
+        TARGET_ENV: ${{ inputs.target_env }}
+        DRY_RUN: ${{ inputs.dry_run }}
+        DEBUG_MODE: ${{ inputs.debug_mode }}
+        FORCE_DEPLOY: ${{ inputs.dab_force_deploy }}
+      run: bash "${GITHUB_ACTION_PATH}/deploy-default.sh"
+
+    - name: Deploy Databricks Asset Bundle
+      if: inputs.mode == 'deploy' && inputs.asset_type == 'app'
+      shell: bash
+      env:
+        TARGET_ENV: ${{ inputs.target_env }}
+        DRY_RUN: ${{ inputs.dry_run }}
+        DEBUG_MODE: ${{ inputs.debug_mode }}
+        FORCE_DEPLOY: ${{ inputs.dab_force_deploy }}
+      run: bash "${GITHUB_ACTION_PATH}/deploy-app.sh"
+
+    - name: Approval granted
+      if: inputs.mode == 'approval'
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        TARGET_ENV: ${{ inputs.target_env }}
+      run: bash "${GITHUB_ACTION_PATH}/approval.sh"

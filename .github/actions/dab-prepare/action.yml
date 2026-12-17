@@ -1,0 +1,55 @@
+name: DAB Prepare
+description: Resolve Databricks secret names, generate the bundle name, download requirements, and validate the bundle.
+inputs:
+  target_env:
+    required: true
+  mode:
+    required: false
+    default: prepare
+    description: secrets, prepare, or notif
+  generate_bundle_name:
+    required: false
+    default: 'true'
+  export_framework_version:
+    required: false
+    default: 'false'
+outputs:
+  domain_upper:
+    value: ${{ steps.databricks_context.outputs.domain_upper }}
+  env_upper:
+    value: ${{ steps.databricks_context.outputs.env_upper }}
+  check:
+    value: ${{ steps.notif_scope.outputs.check }}
+runs:
+  using: composite
+  steps:
+    - name: Resolve Databricks secret context
+      id: databricks_context
+      if: inputs.mode == 'secrets' || inputs.mode == 'prepare'
+      shell: bash
+      env:
+        TARGET_ENV: ${{ inputs.target_env }}
+      run: bash "${GITHUB_ACTION_PATH}/resolve-secret-context.sh"
+
+    - name: Generate bundle name
+      if: inputs.mode == 'prepare' && inputs.generate_bundle_name == 'true'
+      shell: bash
+      run: bash "${GITHUB_ACTION_PATH}/generate-bundle-name.sh"
+
+    - name: Export framework version from requirements.json
+      if: inputs.mode == 'prepare' && inputs.export_framework_version == 'true'
+      shell: bash
+      run: bash "${GITHUB_ACTION_PATH}/export-framework-version.sh"
+
+    - name: Download requirements and bundle validate
+      if: inputs.mode == 'prepare'
+      shell: bash
+      env:
+        TARGET_ENV: ${{ inputs.target_env }}
+      run: bash "${GITHUB_ACTION_PATH}/download-and-validate.sh"
+
+    - name: Resolve notification check scope
+      id: notif_scope
+      if: inputs.mode == 'notif'
+      shell: bash
+      run: bash "${GITHUB_ACTION_PATH}/notif-scope.sh"

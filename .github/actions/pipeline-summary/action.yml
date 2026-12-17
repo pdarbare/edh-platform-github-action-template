@@ -1,0 +1,97 @@
+name: Pipeline Summary
+description: Print the build or deploy job summary.
+inputs:
+  mode:
+    required: true
+    description: build or deploy
+  asset_type:
+    required: true
+  target_env:
+    required: false
+    default: ''
+  event_name:
+    required: false
+    default: ''
+  sonar_only:
+    required: false
+    default: 'false'
+  app_version:
+    required: false
+    default: ''
+  app_tag:
+    required: false
+    default: ''
+  artifact_version:
+    required: false
+    default: ''
+  artifact_tag:
+    required: false
+    default: ''
+  is_snapshot:
+    required: false
+    default: ''
+  tag_exists:
+    required: false
+    default: ''
+  short_sha:
+    required: false
+    default: ''
+  build_outcome:
+    required: false
+    default: ''
+  publish_outcome:
+    required: false
+    default: ''
+  tag_outcome:
+    required: false
+    default: ''
+  app_source:
+    required: false
+    default: ''
+  dry_run:
+    required: false
+    default: 'false'
+  dab_force_deploy:
+    required: false
+    default: 'false'
+  chain_env:
+    required: false
+    default: NONE
+runs:
+  using: composite
+  steps:
+    - name: Build summary
+      if: inputs.mode == 'build'
+      shell: bash
+      env:
+        JOB_STATUS: ${{ job.status }}
+        TARGET_ENV: ${{ inputs.target_env }}
+        EVENT_NAME: ${{ inputs.event_name }}
+        SONAR_ONLY: ${{ inputs.sonar_only }}
+        APP_VERSION_OUT: ${{ inputs.app_version }}
+        APP_TAG_OUT: ${{ inputs.app_tag }}
+        ARTIFACT_VER_OUT: ${{ inputs.artifact_version }}
+        ARTIFACT_TAG_OUT: ${{ inputs.artifact_tag }}
+        IS_SNAPSHOT_OUT: ${{ inputs.is_snapshot }}
+        TAG_EXISTS_OUT: ${{ inputs.tag_exists }}
+        SHORT_SHA_OUT: ${{ inputs.short_sha }}
+        BUILD_OUTCOME: ${{ inputs.build_outcome }}
+        PUBLISH_OUTCOME: ${{ inputs.publish_outcome }}
+        TAG_OUTCOME: ${{ inputs.tag_outcome }}
+        ASSET_TYPE: ${{ inputs.asset_type }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: bash "${GITHUB_ACTION_PATH}/build.sh"
+
+    - name: Deploy summary
+      if: inputs.mode == 'deploy'
+      shell: bash
+      env:
+        JOB_STATUS: ${{ job.status }}
+        TARGET_ENV: ${{ inputs.target_env }}
+        INPUT_SOURCE: ${{ inputs.app_source }}
+        DRY_RUN: ${{ inputs.dry_run }}
+        FORCE_DEPLOY: ${{ inputs.dab_force_deploy }}
+        CHAIN_ENV: ${{ inputs.chain_env }}
+        ASSET_TYPE: ${{ inputs.asset_type }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: bash "${GITHUB_ACTION_PATH}/deploy.sh"

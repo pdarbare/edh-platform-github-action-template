@@ -1,0 +1,57 @@
+name: SonarQube Scan
+description: Prepare, cache, run SonarQube scan and enforce the quality gate.
+inputs:
+  sonar_token:
+    required: true
+outputs:
+  reachable:
+    value: ${{ steps.sonar-prep.outputs.reachable }}
+  quality_gate_status:
+    value: ${{ steps.sonar-quality-gate.outputs.quality_gate_status }}
+runs:
+  using: composite
+  steps:
+    - name: SonarQube Scan -- prepare
+      id: sonar-prep
+      shell: bash
+      env:
+        SONAR_HOST_URL: "https://sonar.qualcomm.com"
+        SONAR_TOKEN: ${{ inputs.sonar_token }}
+        PUSH_BEFORE: ${{ github.event.before }}
+      run: bash "${GITHUB_ACTION_PATH}/prepare.sh"
+
+    - name: SonarQube Scan -- restore scanner cache (Java runtime and plugins)
+      id: sonar-cache
+      if: steps.sonar-prep.outputs.reachable == 'true'
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/.sonar/cache
+        key: sonar-cache-${{ runner.os }}-server-${{ steps.sonar-prep.outputs.server_version }}
+        restore-keys: |
+          sonar-cache-${{ runner.os }}-
+
+    - name: SonarQube Scan -- run
+      if: steps.sonar-prep.outputs.reachable == 'true'
+      uses: sonarsource/sonarqube-scan-action@v6
+      env:
+        SONAR_HOST_URL: "https://sonar.qualcomm.com"
+        SONAR_TOKEN: ${{ inputs.sonar_token }}
+
+    - name: SonarQube Scan -- save scanner cache
+      if: always() && steps.sonar-cache.outputs.cache-hit != 'true' && steps.sonar-cache.outcome == 'success'
+      uses: actions/cache/save@v4
+      with:
+        path: ~/.sonar/cache
+        key: sonar-cache-${{ runner.os }}-server-${{ steps.sonar-prep.outputs.server_version }}
+
+    - name: SonarQube Quality Gate -- check and print results
+      id: sonar-quality-gate
+      if: steps.sonar-prep.outputs.reachable == 'true'
+      shell: bash
+      env:
+        SONAR_HOST_URL: "https://sonar.qualcomm.com"
+        SONAR_TOKEN: ${{ inputs.sonar_token }}
+        EVENT_NAME: ${{ github.event_name }}
+        HEAD_REF: ${{ github.head_ref }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+      run: bash "${GITHUB_ACTION_PATH}/quality-gate.sh"

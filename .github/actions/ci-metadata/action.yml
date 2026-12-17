@@ -1,0 +1,72 @@
+name: CI Metadata
+description: Read branch, APP_VERSION, short SHA, stg_chain_deploy and framework_build; require Terraform on the runner.
+inputs:
+  destroy_dab:
+    required: false
+    default: 'false'
+  sonar_only:
+    required: false
+    default: 'false'
+  caller_event_name:
+    required: false
+    default: ''
+  asset_type:
+    required: false
+    default: ''
+  liquibase_action:
+    required: false
+    default: skip
+outputs:
+  branch_name:
+    value: ${{ steps.meta.outputs.branch_name }}
+  app_version:
+    value: ${{ steps.meta.outputs.app_version }}
+  short_sha:
+    value: ${{ steps.meta.outputs.short_sha }}
+  stg_chain_deploy:
+    value: ${{ steps.meta.outputs.stg_chain_deploy }}
+  framework_build:
+    value: ${{ steps.meta.outputs.framework_build }}
+  destroy_only:
+    value: ${{ steps.meta.outputs.destroy_only }}
+  sonar_only:
+    value: ${{ steps.meta.outputs.sonar_only }}
+  auth_event:
+    value: ${{ steps.meta.outputs.auth_event }}
+  ci_event:
+    value: ${{ steps.meta.outputs.ci_event }}
+  is_feature:
+    value: ${{ steps.meta.outputs.is_feature }}
+  is_publish:
+    value: ${{ steps.meta.outputs.is_publish }}
+  is_develop:
+    value: ${{ steps.meta.outputs.is_develop }}
+  is_main:
+    value: ${{ steps.meta.outputs.is_main }}
+  is_release:
+    value: ${{ steps.meta.outputs.is_release }}
+  is_databricks:
+    value: ${{ steps.meta.outputs.is_databricks }}
+  run_pr_policy:
+    value: ${{ steps.meta.outputs.run_pr_policy }}
+  run_validate_version:
+    value: ${{ steps.meta.outputs.run_validate_version }}
+  run_sonar:
+    value: ${{ steps.meta.outputs.run_sonar }}
+  run_job_validation:
+    value: ${{ steps.meta.outputs.run_job_validation }}
+  run_liquibase:
+    value: ${{ steps.meta.outputs.run_liquibase }}
+runs:
+  using: composite
+  steps:
+    - name: Set branch & version metadata
+      id: meta
+      shell: bash
+      env:
+        DESTROY_DAB: ${{ inputs.destroy_dab }}
+        SONAR_ONLY: ${{ inputs.sonar_only }}
+        CALLER_EVENT_NAME: ${{ inputs.caller_event_name }}
+        ASSET_TYPE: ${{ inputs.asset_type }}
+        LIQUIBASE_ACTION: ${{ inputs.liquibase_action }}
+      run: bash "${GITHUB_ACTION_PATH}/metadata.sh"

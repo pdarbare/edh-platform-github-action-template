@@ -1,0 +1,98 @@
+name: Liquibase Run
+description: Generate Liquibase properties and run deploy, rollback, releaselocks, or plan.
+inputs:
+  stage:
+    required: true
+    description: build or deploy
+  mode:
+    required: true
+    description: setup, env, props, plan, deploy, rollback, releaselocks
+  target_env:
+    required: true
+  dry_run:
+    required: false
+    default: 'false'
+  liquibase_release_type:
+    required: false
+    default: CURRENT_RELEASE
+  liquibase_rollback_layer:
+    required: false
+    default: ''
+  liquibase_rollback_schema:
+    required: false
+    default: ''
+  liquibase_rollback_changeset:
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Resolve Liquibase environment config
+      if: inputs.stage == 'build' && (inputs.mode == 'env' || inputs.mode == 'setup')
+      shell: bash
+      env:
+        TARGET_ENV: ${{ inputs.target_env }}
+      run: bash "${GITHUB_ACTION_PATH}/build-env.sh"
+
+    - name: Generate Liquibase properties
+      if: inputs.stage == 'build' && (inputs.mode == 'props' || inputs.mode == 'setup')
+      shell: bash
+      env:
+        TARGET_ENV: ${{ inputs.target_env }}
+      run: bash "${GITHUB_ACTION_PATH}/build-props.sh"
+
+    - name: Liquibase releaselocks
+      if: inputs.stage == 'build' && inputs.mode == 'releaselocks'
+      shell: bash
+      run: bash "${GITHUB_ACTION_PATH}/build-releaselocks.sh"
+
+    - name: Liquibase deploy
+      if: inputs.stage == 'build' && inputs.mode == 'deploy'
+      shell: bash
+      run: bash "${GITHUB_ACTION_PATH}/build-deploy.sh"
+
+    - name: Liquibase rollback
+      if: inputs.stage == 'build' && inputs.mode == 'rollback'
+      shell: bash
+      env:
+        LIQUIBASE_ROLLBACK_CHANGESET: ${{ inputs.liquibase_rollback_changeset }}
+        LIQUIBASE_ROLLBACK_LAYER: ${{ inputs.liquibase_rollback_layer }}
+        LIQUIBASE_ROLLBACK_SCHEMA: ${{ inputs.liquibase_rollback_schema }}
+      run: bash "${GITHUB_ACTION_PATH}/build-rollback.sh"
+
+    - name: Generate Liquibase properties
+      if: inputs.stage == 'deploy' && (inputs.mode == 'props' || inputs.mode == 'setup')
+      shell: bash
+      env:
+        TARGET_ENV: ${{ inputs.target_env }}
+        LIQUIBASE_RELEASE_TYPE: ${{ inputs.liquibase_release_type }}
+      run: bash "${GITHUB_ACTION_PATH}/deploy-props.sh"
+
+    - name: Liquibase plan
+      if: inputs.stage == 'deploy' && inputs.mode == 'plan'
+      shell: bash
+      run: bash "${GITHUB_ACTION_PATH}/deploy-plan.sh"
+
+    - name: Liquibase release locks
+      if: inputs.stage == 'deploy' && inputs.mode == 'releaselocks'
+      shell: bash
+      env:
+        DRY_RUN: ${{ inputs.dry_run }}
+      run: bash "${GITHUB_ACTION_PATH}/deploy-releaselocks.sh"
+
+    - name: Liquibase deploy
+      if: inputs.stage == 'deploy' && inputs.mode == 'deploy'
+      shell: bash
+      env:
+        DRY_RUN: ${{ inputs.dry_run }}
+      run: bash "${GITHUB_ACTION_PATH}/deploy-update.sh"
+
+    - name: Liquibase rollback
+      if: inputs.stage == 'deploy' && inputs.mode == 'rollback'
+      shell: bash
+      env:
+        DRY_RUN: ${{ inputs.dry_run }}
+        LIQUIBASE_ROLLBACK_CHANGESET: ${{ inputs.liquibase_rollback_changeset }}
+        LIQUIBASE_ROLLBACK_LAYER: ${{ inputs.liquibase_rollback_layer }}
+        LIQUIBASE_ROLLBACK_SCHEMA: ${{ inputs.liquibase_rollback_schema }}
+      run: bash "${GITHUB_ACTION_PATH}/deploy-rollback.sh"

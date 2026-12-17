@@ -1,0 +1,48 @@
+name: Resolve Version Check
+description: Normalize validate-version outputs with SNAPSHOT fallbacks.
+inputs:
+  is_snapshot:
+    required: false
+    default: ''
+  tag_exists:
+    required: false
+    default: ''
+  app_version:
+    required: false
+    default: ''
+  app_tag:
+    required: false
+    default: ''
+  artifact_version:
+    required: false
+    default: ''
+  artifact_tag:
+    required: false
+    default: ''
+outputs:
+  app_version:
+    value: ${{ steps.resolve.outputs.app_version }}
+  app_tag:
+    value: ${{ steps.resolve.outputs.app_tag }}
+  artifact_version:
+    value: ${{ steps.resolve.outputs.artifact_version }}
+  artifact_tag:
+    value: ${{ steps.resolve.outputs.artifact_tag }}
+  is_snapshot:
+    value: ${{ steps.resolve.outputs.is_snapshot }}
+  tag_exists:
+    value: ${{ steps.resolve.outputs.tag_exists }}
+runs:
+  using: composite
+  steps:
+    - name: Resolve version check outputs
+      id: resolve
+      shell: bash
+      env:
+        VALIDATE_IS_SNAPSHOT: ${{ inputs.is_snapshot }}
+        VALIDATE_TAG_EXISTS: ${{ inputs.tag_exists }}
+        VALIDATE_APP_VERSION: ${{ inputs.app_version }}
+        VALIDATE_APP_TAG: ${{ inputs.app_tag }}
+        VALIDATE_ARTIFACT_VERSION: ${{ inputs.artifact_version }}
+        VALIDATE_ARTIFACT_TAG: ${{ inputs.artifact_tag }}
+      run: bash "${GITHUB_ACTION_PATH}/resolve.sh"

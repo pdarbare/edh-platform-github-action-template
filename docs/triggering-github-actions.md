@@ -2,6 +2,8 @@
 
 This document explains the two ways to trigger the pipelines in this repository -- **automatically via branch push** and **manually via the GitHub Actions UI**.
 
+The same branch and promotion rules apply to all four Databricks assets: `databricks`, `dashboard`, `genie`, and `app`. Application repos call the matching wrapper, for example `dashboard-build-pipeline.yml`. See [README.md](../README.md) for caller YAML.
+
 ---
 
 ## 1. Automatic Trigger -- Push to Branch
@@ -10,12 +12,12 @@ Pipelines run automatically when code is pushed to a specific branch. The table 
 
 | Branch | Pipeline Triggered |
 |---|---|
-| `feature/*` | Databricks Build Pipeline |
-| `bugfix/*` | Databricks Build Pipeline |
-| `hotfix/*` | Databricks Build Pipeline |
-| `develop` | Databricks Build Pipeline -> auto-chains to **Deploy DEV** |
-| `release/*` | Databricks Build Pipeline -> auto-chains to **Deploy TST** and **Deploy STG** (parallel; set `stg_chain_deploy=no` to opt out) |
-| `main` | Databricks Build Pipeline |
+| `feature/*` | Asset Build Pipeline |
+| `bugfix/*` | Asset Build Pipeline |
+| `hotfix/*` | Asset Build Pipeline |
+| `develop` | Asset Build Pipeline -> auto-chains to **Deploy DEV** |
+| `release/*` | Asset Build Pipeline -> auto-chains to **Deploy TST** and **Deploy STG** (parallel; set `stg_chain_deploy=no` to opt out) |
+| `main` | Asset Build Pipeline -> auto-chains to **Deploy PRD** |
 
 ### How it works
 
@@ -26,12 +28,12 @@ Developer pushes to feature/my-feature
         |
 Caller workflow fires (push event)
         |
-Databricks Build Pipeline runs:
+Asset Build Pipeline runs:
   [+] Validate version
   [+] SonarQube scan
   [+] DAB local deploy
-  [+] Liquibase changelog generation
-  [+] Liquibase deploy / rollback (if liquibase_action != skip)
+  [+] Liquibase changelog generation   (databricks assets only)
+  [+] Liquibase deploy / rollback      (databricks assets only, if liquibase_action != skip)
 ```
 
 ### Branch to Environment auto-chain
@@ -86,7 +88,9 @@ Both pipelines can be triggered manually from the GitHub Actions UI without push
 
 ---
 
-## Databricks Build Pipeline -- Manual Trigger Inputs
+## Build Pipeline -- Manual Trigger Inputs
+
+Dashboard, genie, and app builds use `runner`, `target_env`, `destroy_dab`, and `sonar_only`. Databricks builds also accept the Liquibase inputs below.
 
 | Input | Type | Default | Description |
 |---|---|---|---|
@@ -126,7 +130,9 @@ liquibase_rollback_changeset: delete-me_silver_demand_planning_1.3_200_653_1
 
 ---
 
-## Databricks Deploy Pipeline -- Manual Trigger Inputs
+## Deploy Pipeline -- Manual Trigger Inputs
+
+Dashboard, genie, and app deploys use `target_env`, `app_source`, `chain_env`, `dry_run`, `debug_mode`, and `dab_force_deploy`. Databricks deploys also accept the Liquibase inputs below.
 
 | Input | Type | Default | Description |
 |---|---|---|---|
@@ -252,7 +258,7 @@ liquibase_rollback_changeset: delete-me_silver_demand_planning_1.3_200_653_1
                                |
                   +------------+------------+
                   |                         |
-           Build Pipeline            Deploy Pipeline
+           Asset Build Pipeline      Asset Deploy Pipeline
            (any branch)                     |
                                +-----------+-----------+-----------+
                                |           |           |           |

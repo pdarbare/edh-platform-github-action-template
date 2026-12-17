@@ -1,0 +1,99 @@
+name: Deploy Resolve Version
+description: Resolve app_source and deploy tag, then run deploy checks 1-3.
+inputs:
+  mode:
+    required: true
+    description: prepare, deploy-job, check1, check2, check3, env, env-simple, secrets
+  app_source:
+    required: false
+    default: ''
+  target_env:
+    required: true
+  chain_env:
+    required: false
+    default: NONE
+  allow_snapshot:
+    required: false
+    default: 'false'
+outputs:
+  app_source:
+    value: ${{ steps.resolve_version.outputs.app_source }}
+  deploy_version:
+    value: ${{ steps.resolve_deploy_version.outputs.deploy_version }}
+  deploy_tag:
+    value: ${{ steps.resolve_deploy_version.outputs.deploy_tag }}
+  domain_upper:
+    value: ${{ steps.databricks_context.outputs.domain_upper }}
+  env_upper:
+    value: ${{ steps.databricks_context.outputs.env_upper }}
+runs:
+  using: composite
+  steps:
+    - name: Resolve app_source version
+      id: resolve_version
+      if: inputs.mode == 'prepare'
+      shell: bash
+      env:
+        APP_SOURCE_INPUT: ${{ inputs.app_source }}
+        TARGET_ENV: ${{ inputs.target_env }}
+        CHAIN_ENV: ${{ inputs.chain_env }}
+        ALLOW_SNAPSHOT: ${{ inputs.allow_snapshot }}
+      run: bash "${GITHUB_ACTION_PATH}/resolve-app-source.sh"
+
+    - name: Resolve app_source for deploy job
+      if: inputs.mode == 'deploy-job'
+      shell: bash
+      env:
+        APP_SOURCE_INPUT: ${{ inputs.app_source }}
+        TARGET_ENV: ${{ inputs.target_env }}
+        ALLOW_SNAPSHOT: ${{ inputs.allow_snapshot }}
+      run: bash "${GITHUB_ACTION_PATH}/resolve-app-source-job.sh"
+
+    - name: Resolve deploy artifact version
+      id: resolve_deploy_version
+      if: inputs.mode == 'prepare' || inputs.mode == 'deploy-job'
+      shell: bash
+      env:
+        TARGET_ENV: ${{ inputs.target_env }}
+      run: bash "${GITHUB_ACTION_PATH}/resolve-deploy-version.sh"
+
+    - name: Check 1
+      if: inputs.mode == 'check1'
+      shell: bash
+      env:
+        TARGET_ENV: ${{ inputs.target_env }}
+      run: bash "${GITHUB_ACTION_PATH}/check1.sh"
+
+    - name: Check 2
+      if: inputs.mode == 'check2'
+      shell: bash
+      run: bash "${GITHUB_ACTION_PATH}/check2.sh"
+
+    - name: Check 3
+      if: inputs.mode == 'check3'
+      shell: bash
+      env:
+        TARGET_ENV: ${{ inputs.target_env }}
+      run: bash "${GITHUB_ACTION_PATH}/check3.sh"
+
+    - name: Resolve environment config
+      if: inputs.mode == 'env'
+      shell: bash
+      env:
+        TARGET_ENV: ${{ inputs.target_env }}
+      run: bash "${GITHUB_ACTION_PATH}/resolve-env.sh"
+
+    - name: Resolve environment config
+      if: inputs.mode == 'env-simple'
+      shell: bash
+      env:
+        TARGET_ENV: ${{ inputs.target_env }}
+      run: bash "${GITHUB_ACTION_PATH}/resolve-env-simple.sh"
+
+    - name: Resolve Databricks secret context
+      id: databricks_context
+      if: inputs.mode == 'secrets'
+      shell: bash
+      env:
+        TARGET_ENV: ${{ inputs.target_env }}
+      run: bash "${GITHUB_ACTION_PATH}/secret-context.sh"

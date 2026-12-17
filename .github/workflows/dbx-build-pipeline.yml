@@ -1,0 +1,383 @@
+name: DBX Build Pipeline
+on:
+  workflow_call:
+    inputs:
+      asset_type:
+        description: Databricks asset type. One of databricks, dashboard, genie, app.
+        required: true
+        type: string
+      runner:
+        required: false
+        type: string
+        default: org-arc-runner-set
+      destroy_dab:
+        required: false
+        type: string
+        default: 'false'
+      target_env:
+        required: false
+        type: string
+        default: dev
+      caller_event_name:
+        required: false
+        type: string
+        default: ''
+      sonar_only:
+        required: false
+        type: string
+        default: 'false'
+      liquibase_action:
+        required: false
+        type: string
+        default: skip
+      liquibase_rollback_layer:
+        required: false
+        type: string
+        default: ''
+      liquibase_rollback_schema:
+        required: false
+        type: string
+        default: ''
+      liquibase_rollback_changeset:
+        required: false
+        type: string
+        default: ''
+    outputs:
+      app_version:
+        description: Application version from application.properties
+        value: ${{ jobs.ci-build.outputs.app_version }}
+      short_sha:
+        description: Short Git commit SHA
+        value: ${{ jobs.ci-build.outputs.short_sha }}
+
+env:
+  AWS_DEFAULT_REGION: us-west-2
+  ARTIFACT_STORE_BUCKET: edh-platform-dev-us-west-2-databricks-artifact-store
+  DESTROY_ONLY: ${{ format('{0}', inputs.destroy_dab) == 'true' }}
+
+jobs:
+  ci-build:
+    name: CI Build
+    runs-on: ${{ inputs.target_env }}-${{ inputs.runner }}
+    timeout-minutes: 15
+    environment: ${{ inputs.target_env }}
+    outputs:
+      app_version:      ${{ steps.version_check.outputs.app_version }}
+      short_sha:        ${{ steps.meta.outputs.short_sha }}
+      is_snapshot:      ${{ steps.version_check.outputs.is_snapshot }}
+      stg_chain_deploy: ${{ steps.meta.outputs.stg_chain_deploy }}
+      framework_build:  ${{ steps.meta.outputs.framework_build }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: meta
+        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/ci-metadata@v1.0.25
+        with:
+          destroy_dab: ${{ inputs.destroy_dab }}
+          sonar_only: ${{ inputs.sonar_only }}
+          caller_event_name: ${{ inputs.caller_event_name }}
+          asset_type: ${{ inputs.asset_type }}
+          liquibase_action: ${{ inputs.liquibase_action }}
+
+      - name: PR merge policy check
+        if: steps.meta.outputs.run_pr_policy == 'true'
+        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/pr-merge-policy@v1.0.25
+
+      - name: Validate Branch and Version
+        id: validate_version
+        if: steps.meta.outputs.run_validate_version == 'true'
+        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/validate-version@v1.0.25
+
+      - name: Resolve version check outputs
+        id: version_check
+        if: steps.meta.outputs.ci_event == 'true'
+        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/resolve-version-check@v1.0.25
+        with:
+          is_snapshot: ${{ steps.validate_version.outputs.is_snapshot }}
+          tag_exists: ${{ steps.validate_version.outputs.tag_exists }}
+          app_version: ${{ steps.validate_version.outputs.app_version }}
+          app_tag: ${{ steps.validate_version.outputs.app_tag }}
+          artifact_version: ${{ steps.validate_version.outputs.artifact_version }}
+          artifact_tag: ${{ steps.validate_version.outputs.artifact_tag }}
+
+      - name: Validate Databricks Configurations
+        if: steps.meta.outputs.ci_event == 'true' && steps.meta.outputs.is_feature == 'true'
+        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/validate-databricks-configurations@v1.0.25
+
+      - name: SonarQube Scan
+        if: steps.meta.outputs.run_sonar == 'true'
+        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/sonar-scan@v1.0.25
+        with:
+          sonar_token: ${{ secrets.EDH_SONAR_TOKEN }}
+
+      - name: Framework Build
+        if: |
+          steps.meta.outputs.is_databricks == 'true' &&
+          steps.meta.outputs.ci_event == 'true' &&
+          steps.meta.outputs.framework_build == 'yes' &&
+          (
+            steps.meta.outputs.is_feature == 'true' ||
+            (steps.meta.outputs.is_publish == 'true' && steps.version_check.outputs.tag_exists == 'false')
+          )
+        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/framework-build@v1.0.25
+        with:
+          app_version: ${{ steps.version_check.outputs.app_version || env.APP_VERSION }}
+
+      - name: Resolve notification check scope
+        id: notif_scope
+        if: steps.meta.outputs.is_databricks == 'true'
+        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/dab-prepare@v1.0.25
+        with:
+          target_env: ${{ inputs.target_env }}
+          mode: notif
+
+      - name: Job Configuration Validation(Tag.yml and Notification.yml)
+        if: steps.meta.outputs.run_job_validation == 'true'
+        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/validate-job-configuration@v1.0.25
+        with:
+          check_notifications: ${{ steps.notif_scope.outputs.check }}
+
+      - name: Resolve Databricks secret context
+        id: databricks_context
+        if: steps.meta.outputs.auth_event == 'true' && steps.meta.outputs.sonar_only != 'true'
+        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/dab-prepare@v1.0.25
+        with:
+          target_env: ${{ inputs.target_env }}
+          mode: secrets
+
+      - name: Configure Databricks
+        if: steps.meta.outputs.auth_event == 'true' && steps.meta.outputs.sonar_only != 'true'
+        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/configure-databricks@v1.0.25
+        with:
+          target_env: ${{ inputs.target_env }}
+          profile: DEFAULT
+        env:
+          DATABRICKS_CLIENT_ID:     ${{ secrets[format('EDH_DBXWF_{0}_{1}_CLIENT_ID',     steps.databricks_context.outputs.domain_upper, steps.databricks_context.outputs.env_upper)] }}
+          DATABRICKS_CLIENT_SECRET: ${{ secrets[format('EDH_DBXWF_{0}_{1}_CLIENT_SECRET', steps.databricks_context.outputs.domain_upper, steps.databricks_context.outputs.env_upper)] }}
+
+      - name: Configure AWS Credentials via Role Chaining
+        if: steps.meta.outputs.auth_event == 'true' && steps.meta.outputs.sonar_only != 'true'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.EDH_ARTIFACT_AWS_DENG_ROLE_ARN }}
+          role-chaining: false
+          aws-region: us-west-2
+
+      - name: Prepare bundle
+        if: steps.meta.outputs.auth_event == 'true' && steps.meta.outputs.sonar_only != 'true'
+        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/dab-prepare@v1.0.25
+        with:
+          target_env: ${{ inputs.target_env }}
+          mode: prepare
+          generate_bundle_name: ${{ steps.meta.outputs.destroy_only != 'true' && 'true' || 'false' }}
+          export_framework_version: ${{ steps.meta.outputs.is_databricks == 'true' && 'true' || 'false' }}
+
+      - name: DAB local deploy
+        if: steps.meta.outputs.ci_event == 'true' && steps.meta.outputs.is_feature == 'true'
+        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/dab-local@v1.0.25
+        with:
+          asset_type: ${{ inputs.asset_type }}
+          mode: deploy
+
+      - name: DAB local destroy
+        if: steps.meta.outputs.auth_event == 'true' && steps.meta.outputs.sonar_only != 'true'
+        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/dab-local@v1.0.25
+        with:
+          asset_type: ${{ inputs.asset_type }}
+          mode: destroy
+          destroy_dab: ${{ inputs.destroy_dab }}
+
+      - name: Liquibase Changelog File Creation
+        if: steps.meta.outputs.is_databricks == 'true' && steps.meta.outputs.ci_event == 'true' && steps.meta.outputs.is_feature == 'true'
+        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/liquibase-changelog-creation@v1.0.25
+        env:
+          BRANCH_NAME:     ${{ env.BRANCH_NAME }}
+          APP_VERSION:     ${{ env.APP_VERSION }}
+          SQL_DIR:         src/sql
+          TEMP_DIR:        tmp/liquibase
+          GIT_AUTHOR:      github-actions[bot]@users.noreply.github.com
+          GIT_AUTHOR_NAME: github-actions[bot]
+          GITHUB_TOKEN:    ${{ github.token }}
+
+      - name: Prepare Liquibase
+        if: steps.meta.outputs.run_liquibase == 'true'
+        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/liquibase-run@v1.0.25
+        with:
+          stage: build
+          mode: setup
+          target_env: ${{ inputs.target_env }}
+
+      - name: Run Liquibase
+        if: steps.meta.outputs.run_liquibase == 'true'
+        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/liquibase-run@v1.0.25
+        with:
+          stage: build
+          mode: ${{ inputs.liquibase_action }}
+          target_env: ${{ inputs.target_env }}
+          liquibase_rollback_layer: ${{ inputs.liquibase_rollback_layer }}
+          liquibase_rollback_schema: ${{ inputs.liquibase_rollback_schema }}
+          liquibase_rollback_changeset: ${{ inputs.liquibase_rollback_changeset }}
+
+      - name: Build Artifacts
+        id: build_artifacts
+        if: |
+          steps.meta.outputs.ci_event == 'true' &&
+          steps.meta.outputs.is_publish == 'true' &&
+          steps.version_check.outputs.is_snapshot == 'false' &&
+          steps.version_check.outputs.tag_exists  == 'false'
+        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/publish-artifact@v1.0.25
+        with:
+          mode: build
+
+      - name: Publish framework wheel, notebooks and smoke test DAB
+        if: |
+          steps.meta.outputs.is_databricks == 'true' &&
+          steps.meta.outputs.ci_event == 'true' &&
+          steps.meta.outputs.framework_build == 'yes' &&
+          steps.meta.outputs.is_main == 'true' &&
+          steps.version_check.outputs.is_snapshot == 'false' &&
+          steps.version_check.outputs.tag_exists  == 'false'
+        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/publish-artifact@v1.0.25
+        with:
+          mode: framework
+          app_version: ${{ steps.version_check.outputs.app_version }}
+
+      - name: Publish Artifacts
+        id: publish_artifacts
+        if: |
+          steps.meta.outputs.ci_event == 'true' &&
+          steps.meta.outputs.is_publish == 'true' &&
+          steps.version_check.outputs.is_snapshot == 'false' &&
+          steps.version_check.outputs.tag_exists  == 'false'
+        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/publish-artifact@v1.0.25
+        with:
+          mode: publish
+          artifact_tag: ${{ steps.version_check.outputs.artifact_tag }}
+
+      - name: Version Code
+        id: version_code
+        if: |
+          steps.meta.outputs.ci_event == 'true' &&
+          steps.meta.outputs.is_publish == 'true' &&
+          steps.version_check.outputs.is_snapshot == 'false' &&
+          steps.version_check.outputs.tag_exists  == 'false'
+        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/publish-artifact@v1.0.25
+        with:
+          mode: tag
+          app_tag: ${{ steps.version_check.outputs.app_tag }}
+          artifact_tag: ${{ steps.version_check.outputs.artifact_tag }}
+
+      - name: Build Summary
+        if: always() && env.DESTROY_ONLY != 'true'
+        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/pipeline-summary@v1.0.25
+        with:
+          mode: build
+          asset_type: ${{ inputs.asset_type }}
+          target_env: ${{ inputs.target_env }}
+          event_name: ${{ inputs.caller_event_name || github.event_name }}
+          sonar_only: ${{ inputs.sonar_only }}
+          app_version: ${{ steps.version_check.outputs.app_version }}
+          app_tag: ${{ steps.version_check.outputs.app_tag }}
+          artifact_version: ${{ steps.version_check.outputs.artifact_version }}
+          artifact_tag: ${{ steps.version_check.outputs.artifact_tag }}
+          is_snapshot: ${{ steps.version_check.outputs.is_snapshot }}
+          tag_exists: ${{ steps.version_check.outputs.tag_exists }}
+          short_sha: ${{ steps.meta.outputs.short_sha }}
+          build_outcome: ${{ steps.build_artifacts.outcome }}
+          publish_outcome: ${{ steps.publish_artifacts.outcome }}
+          tag_outcome: ${{ steps.version_code.outcome }}
+
+  trigger-deploy-dev:
+    name: Trigger Deploy -> DEV
+    needs: ci-build
+    if: |
+      format('{0}', inputs.destroy_dab) != 'true' &&
+      format('{0}', inputs.sonar_only) != 'true' &&
+      (inputs.caller_event_name == 'push' || inputs.caller_event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/develop' &&
+      needs.ci-build.result == 'success' &&
+      (inputs.asset_type == 'databricks' || needs.ci-build.outputs.is_snapshot == 'false')
+    uses: ./.github/workflows/dbx-deploy-pipeline.yml
+    with:
+      asset_type:       ${{ inputs.asset_type }}
+      runner:           org-arc-runner-set
+      target_env:       dev
+      app_source:       ${{ inputs.asset_type == 'databricks' && needs.ci-build.outputs.is_snapshot == 'true' && format('{0}-SNAPSHOT', needs.ci-build.outputs.app_version) || needs.ci-build.outputs.app_version }}
+      chain_env:        NONE
+      liquibase_action: ${{ inputs.asset_type == 'databricks' && (inputs.liquibase_action || 'deploy') || 'skip' }}
+      dry_run:          'false'
+      debug_mode:       'false'
+      dab_force_deploy: 'false'
+    secrets: inherit
+
+  trigger-deploy-tst:
+    name: Trigger Deploy -> TST
+    needs: ci-build
+    if: |
+      format('{0}', inputs.destroy_dab) != 'true' &&
+      format('{0}', inputs.sonar_only) != 'true' &&
+      (inputs.caller_event_name == 'push' || inputs.caller_event_name == 'workflow_dispatch') &&
+      startsWith(github.ref, 'refs/heads/release/') &&
+      needs.ci-build.result == 'success' &&
+      needs.ci-build.outputs.is_snapshot == 'false'
+    uses: ./.github/workflows/dbx-deploy-pipeline.yml
+    with:
+      asset_type:       ${{ inputs.asset_type }}
+      runner:           org-arc-runner-set
+      target_env:       tst
+      app_source:       ${{ needs.ci-build.outputs.app_version }}
+      chain_env:        NONE
+      liquibase_action: ${{ inputs.asset_type == 'databricks' && (inputs.liquibase_action || 'deploy') || 'skip' }}
+      dry_run:          'false'
+      debug_mode:       'false'
+      dab_force_deploy: 'false'
+    secrets: inherit
+
+  trigger-deploy-stg:
+    name: Trigger Deploy -> STG
+    needs: ci-build
+    if: |
+      format('{0}', inputs.destroy_dab) != 'true' &&
+      format('{0}', inputs.sonar_only) != 'true' &&
+      (inputs.caller_event_name == 'push' || inputs.caller_event_name == 'workflow_dispatch') &&
+      startsWith(github.ref, 'refs/heads/release/') &&
+      needs.ci-build.result == 'success' &&
+      needs.ci-build.outputs.is_snapshot == 'false' &&
+      needs.ci-build.outputs.stg_chain_deploy == 'yes'
+    uses: ./.github/workflows/dbx-deploy-pipeline.yml
+    with:
+      asset_type:       ${{ inputs.asset_type }}
+      runner:           org-arc-runner-set
+      target_env:       stg
+      app_source:       ${{ needs.ci-build.outputs.app_version }}
+      chain_env:        NONE
+      liquibase_action: ${{ inputs.asset_type == 'databricks' && (inputs.liquibase_action || 'deploy') || 'skip' }}
+      dry_run:          'false'
+      debug_mode:       'false'
+      dab_force_deploy: 'false'
+    secrets: inherit
+
+  trigger-deploy-prd:
+    name: Trigger Deploy -> PRD
+    needs: ci-build
+    if: |
+      format('{0}', inputs.destroy_dab) != 'true' &&
+      format('{0}', inputs.sonar_only) != 'true' &&
+      (inputs.caller_event_name == 'push' || inputs.caller_event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main' &&
+      needs.ci-build.result == 'success' &&
+      needs.ci-build.outputs.is_snapshot == 'false'
+    uses: ./.github/workflows/dbx-deploy-pipeline.yml
+    with:
+      asset_type:       ${{ inputs.asset_type }}
+      runner:           org-arc-runner-set
+      target_env:       prd
+      app_source:       ${{ needs.ci-build.outputs.app_version }}
+      chain_env:        NONE
+      liquibase_action: ${{ inputs.asset_type == 'databricks' && (inputs.liquibase_action || 'deploy') || 'skip' }}
+      dry_run:          'false'
+      debug_mode:       'false'
+      dab_force_deploy: 'false'
+    secrets: inherit

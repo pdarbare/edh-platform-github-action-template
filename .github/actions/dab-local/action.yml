@@ -1,0 +1,38 @@
+name: DAB Local
+description: Deploy or destroy the local Databricks Asset Bundle for a branch.
+inputs:
+  asset_type:
+    required: true
+  mode:
+    required: true
+    description: deploy or destroy
+  destroy_dab:
+    required: false
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - name: DAB local deploy
+      if: inputs.mode == 'deploy' && inputs.asset_type == 'dashboard'
+      shell: bash
+      run: bash "${GITHUB_ACTION_PATH}/deploy-dashboard.sh"
+    - name: DAB local deploy
+      if: inputs.mode == 'deploy' && inputs.asset_type != 'dashboard' && inputs.asset_type != 'app'
+      shell: bash
+      run: bash "${GITHUB_ACTION_PATH}/deploy-default.sh"
+    - name: DAB local deploy
+      if: inputs.mode == 'deploy' && inputs.asset_type == 'app'
+      shell: bash
+      run: bash "${GITHUB_ACTION_PATH}/deploy-app.sh"
+    - name: DAB local destroy
+      if: inputs.mode == 'destroy' && inputs.asset_type != 'app'
+      shell: bash
+      env:
+        DESTROY_DAB: ${{ inputs.destroy_dab }}
+      run: bash "${GITHUB_ACTION_PATH}/destroy-default.sh"
+    - name: DAB local destroy
+      if: inputs.mode == 'destroy' && inputs.asset_type == 'app'
+      shell: bash
+      env:
+        DESTROY_DAB: ${{ inputs.destroy_dab }}
+      run: bash "${GITHUB_ACTION_PATH}/destroy-app.sh"
