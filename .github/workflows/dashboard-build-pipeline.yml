@@ -56,6 +56,11 @@ on:
         description: Short Git commit SHA
         value: ${{ jobs.build.outputs.short_sha }}
 
+permissions:
+  id-token: write
+  contents: write
+  actions: read
+
 jobs:
   build:
     uses: pdarbare/edh-platform-github-action-template/.github/workflows/dbx-build-pipeline.yml@refactor/unified-dbx-cicd

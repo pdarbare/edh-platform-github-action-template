@@ -58,6 +58,11 @@ env:
   AWS_REGION:            us-west-2
   ARTIFACT_STORE_BUCKET: edh-platform-dev-us-west-2-databricks-artifact-store
 
+permissions:
+  id-token: write
+  contents: write
+  actions: read
+
 jobs:
   prepare:
     name: Prepare -> ${{ inputs.target_env }}
@@ -126,7 +131,6 @@ jobs:
           DATABRICKS_CLIENT_SECRET: ${{ secrets[format('EDH_DBXWF_{0}_{1}_CLIENT_SECRET', steps.databricks_context.outputs.domain_upper, steps.databricks_context.outputs.env_upper)] }}
 
       - name: Configure AWS Credentials via Role Chaining
-        if: secrets.EDH_ARTIFACT_AWS_DENG_ROLE_ARN != ''
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.EDH_ARTIFACT_AWS_DENG_ROLE_ARN }}
@@ -255,7 +259,6 @@ jobs:
           DATABRICKS_CLIENT_SECRET: ${{ secrets[format('EDH_DBXWF_{0}_{1}_CLIENT_SECRET', steps.databricks_context.outputs.domain_upper, steps.databricks_context.outputs.env_upper)] }}
 
       - name: Configure AWS Credentials via Role Chaining
-        if: secrets.EDH_ARTIFACT_AWS_DENG_ROLE_ARN != ''
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.EDH_ARTIFACT_AWS_DENG_ROLE_ARN }}

@@ -72,6 +72,11 @@ on:
         type: string
         default: 'false'
 
+permissions:
+  id-token: write
+  contents: write
+  actions: read
+
 jobs:
   deploy:
     uses: pdarbare/edh-platform-github-action-template/.github/workflows/dbx-deploy-pipeline.yml@refactor/unified-dbx-cicd

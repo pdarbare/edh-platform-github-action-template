@@ -56,6 +56,11 @@ env:
   ARTIFACT_STORE_BUCKET: edh-platform-dev-us-west-2-databricks-artifact-store
   DESTROY_ONLY: ${{ format('{0}', inputs.destroy_dab) == 'true' }}
 
+permissions:
+  id-token: write
+  contents: write
+  actions: read
+
 jobs:
   ci-build:
     name: CI Build
@@ -156,7 +161,7 @@ jobs:
           DATABRICKS_CLIENT_SECRET: ${{ secrets[format('EDH_DBXWF_{0}_{1}_CLIENT_SECRET', steps.databricks_context.outputs.domain_upper, steps.databricks_context.outputs.env_upper)] }}
 
       - name: Configure AWS Credentials via Role Chaining
-        if: steps.meta.outputs.auth_event == 'true' && steps.meta.outputs.sonar_only != 'true' && secrets.EDH_ARTIFACT_AWS_DENG_ROLE_ARN != ''
+        if: steps.meta.outputs.auth_event == 'true' && steps.meta.outputs.sonar_only != 'true'
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.EDH_ARTIFACT_AWS_DENG_ROLE_ARN }}
