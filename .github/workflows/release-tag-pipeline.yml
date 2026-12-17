@@ -1,0 +1,484 @@
+# ==============================================================
+# Release Tag Pipeline
+#
+# Triggered on: pull_request (opened, synchronize, reopened, closed/merged)
+#
+# On Pull Request (open / sync / reopen):
+#   - Reads APP_VERSION from application.properties
+#   - Fails the build if the tag v<APP_VERSION> already exists on remote
+#
+# On Pull Request merged into main:
+#   - Reads APP_VERSION from application.properties on main
+#   - Scans ALL files under .github/** for lines that reference
+#       uses: qcom-it-627/edh-platform-github-action-template/...@v1.0.25
+#     and rewrites the tag to v<APP_VERSION>
+#   - Commits the updated .github files back to main
+#   - Creates and pushes the annotated tag  v<MAJOR>.<MINOR>.<PATCH>
+#   - Force-moves the floating major tag    v<MAJOR>  to the same commit
+# ==============================================================
+
+name: Release Tag Pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      retarget_major_tag:
+        description: 'Force-move the floating major tag (e.g. v1) to a specific existing version tag (e.g. v1.0.0). Leave empty for normal release flow.'
+        required: false
+        default: ''
+        type: string
+
+  pull_request:
+    branches:
+      - main
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - closed
+
+permissions:
+  contents: write   # needed to push tags and commits back to main
+
+jobs:
+  # ============================================================================
+  # JOB 0 - RETARGET MAJOR TAG  (workflow_dispatch only)
+  # Allows force-moving a floating major tag (e.g. v1) back to any existing
+  # version tag (e.g. v1.0.0) without triggering a full release.
+  # ============================================================================
+  retarget-major-tag:
+    name: Retarget Major Tag
+    if: github.event_name == 'workflow_dispatch' && inputs.retarget_major_tag != ''
+    runs-on: dev-org-arc-runner-set
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.GH_WORKFLOW_TOKEN }}
+
+      - name: Validate and retarget major tag
+        shell: bash
+        env:
+          TARGET_TAG: ${{ inputs.retarget_major_tag }}
+        run: |
+          set -euo pipefail
+
+          # -- Normalise -- strip leading 'v' then re-add for consistency -------------
+          TARGET_TAG_CLEAN="v${TARGET_TAG#v}"
+
+          # -- Derive major tag from target (e.g. v1.0.0 -> v1) -------------------
+          VERSION_CLEAN="${TARGET_TAG_CLEAN#v}"
+          MAJOR=$(echo "$VERSION_CLEAN" | cut -d'.' -f1)
+          MAJOR_TAG="v${MAJOR}"
+
+          echo "=============================================================="
+          echo "  Retarget Major Tag"
+          echo "  Target version tag : $TARGET_TAG_CLEAN"
+          echo "  Major tag to move  : $MAJOR_TAG"
+          echo "=============================================================="
+
+          # -- Fetch all remote tags -----------------------------------------
+          git fetch --tags --force origin
+
+          # -- Validate the target version tag exists on remote ------------------
+          if ! git tag --list | grep -qx "$TARGET_TAG_CLEAN"; then
+            echo "::error::[FAILED] Tag '$TARGET_TAG_CLEAN' does not exist on remote."
+            echo "::error::   Cannot retarget '$MAJOR_TAG' to a non-existent tag."
+            echo "::error::   Available version tags:"
+            git tag --list | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -20 | while read -r t; do
+              echo "::error::     - $t"
+            done
+            exit 1
+          fi
+
+          # -- Show where major tag currently points --------------------------
+          CURRENT_SHA=$(git rev-parse "${MAJOR_TAG}" 2>/dev/null || echo "(not set)")
+          TARGET_SHA=$(git rev-parse "${TARGET_TAG_CLEAN}^{}")
+
+          echo ""
+          echo "  Current state:"
+          echo "    $MAJOR_TAG  ->  ${CURRENT_SHA}"
+          echo "  Target state:"
+          echo "    $MAJOR_TAG  ->  $TARGET_TAG_CLEAN  ($TARGET_SHA)"
+
+          if [ "$CURRENT_SHA" == "$TARGET_SHA" ]; then
+            echo ""
+            echo "  [WARNING]  '$MAJOR_TAG' already points to '$TARGET_TAG_CLEAN' -- nothing to do."
+            exit 0
+          fi
+
+          # -- Configure git --------------------------------------------------
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          # -- Delete local major tag and recreate pointing to target --------------
+          git tag -d "$MAJOR_TAG" 2>/dev/null || true
+          git tag "$MAJOR_TAG" "${TARGET_TAG_CLEAN}^{}"
+          git push origin "$MAJOR_TAG" --force
+
+          echo ""
+          echo "=============================================================="
+          echo "  [OK]  Retarget complete"
+          echo "  $MAJOR_TAG  now points to  $TARGET_TAG_CLEAN  ($TARGET_SHA)"
+          echo "=============================================================="
+
+  # ============================================================================
+  # JOB 1 - PR CHECK
+  # Runs on every PR event EXCEPT a merged close.
+  # Reads application.properties and fails if the tag already exists.
+  # ============================================================================
+  pr-tag-check:
+    name: PR Check -- Validate tag does not exist
+    # Run on open / sync / reopen; skip when the PR is merged (handled by job 2)
+    if: |
+      github.event_name == 'pull_request' &&
+      (
+        github.event.action != 'closed' ||
+        github.event.pull_request.merged != true
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      # -- 1. Checkout the PR head so we can read application.properties -------
+      - name: Checkout PR head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0          # full history needed for ls-remote tag check
+
+      # -- 2. Read APP_VERSION from application.properties ---------------------
+      - name: Read APP_VERSION from application.properties
+        id: read_version
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ ! -f "application.properties" ]; then
+            echo "::error::[FAILED] application.properties not found in repository root."
+            exit 1
+          fi
+
+          APP_VERSION=$(grep '^APP_VERSION=' application.properties \
+            | cut -d'=' -f2 \
+            | tr -d '[:space:]')
+
+          if [ -z "$APP_VERSION" ]; then
+            echo "::error::[FAILED] APP_VERSION key not found in application.properties."
+            exit 1
+          fi
+
+          # Strip -SNAPSHOT suffix for tag comparison
+          APP_VERSION_CLEAN="${APP_VERSION%-SNAPSHOT}"
+          APP_TAG="v${APP_VERSION_CLEAN}"
+
+          echo "=============================================================="
+          echo "  application.properties version check"
+          echo "  Raw APP_VERSION   : $APP_VERSION"
+          echo "  Clean APP_VERSION : $APP_VERSION_CLEAN"
+          echo "  Derived tag       : $APP_TAG"
+          echo "=============================================================="
+
+          echo "app_version=${APP_VERSION}"         >> "$GITHUB_OUTPUT"
+          echo "app_version_clean=${APP_VERSION_CLEAN}" >> "$GITHUB_OUTPUT"
+          echo "app_tag=${APP_TAG}"                 >> "$GITHUB_OUTPUT"
+
+      # -- 3. Fail if the tag already exists on remote --------------------------
+      - name: Check tag does not already exist
+        shell: bash
+        env:
+          APP_TAG: ${{ steps.read_version.outputs.app_tag }}
+          APP_VERSION: ${{ steps.read_version.outputs.app_version }}
+        run: |
+          set -euo pipefail
+
+          echo "=============================================================="
+          echo "  Tag pre-existence check"
+          echo "  APP_VERSION : $APP_VERSION"
+          echo "  APP_TAG     : $APP_TAG"
+          echo "=============================================================="
+
+          # Fetch all remote tags
+          EXISTING_TAGS=$(git ls-remote --tags origin 2>/dev/null \
+            | awk '{print $2}' \
+            | sed 's|refs/tags/||' \
+            | sed 's|\^{}||' \
+            | sort -u)
+
+          echo "  Checking remote tags for: $APP_TAG"
+
+          if echo "$EXISTING_TAGS" | grep -qx "$APP_TAG"; then
+            echo ""
+            echo "::error::[FAILED] BUILD FAILED -- Tag '$APP_TAG' already exists on remote."
+            echo "::error::   APP_VERSION : $APP_VERSION"
+            echo "::error::   APP_TAG     : $APP_TAG"
+            echo "::error::   A tag for this version has already been published."
+            echo "::error::   Please increment APP_VERSION in application.properties before merging."
+            echo "::error::   Example: bump from $APP_VERSION to a new patch/minor/major version."
+            echo ""
+            echo "  Recent tags on remote:"
+            echo "$EXISTING_TAGS" | grep '^v' | sort -V | tail -10 | while read -r t; do
+              echo "    - $t"
+            done
+            exit 1
+          fi
+
+          echo ""
+          echo "  [OK] Tag '$APP_TAG' does NOT exist on remote -- safe to merge."
+          echo "=============================================================="
+
+  # ============================================================================
+  # JOB 2 - RELEASE TAG
+  # Runs ONLY when the PR is merged into main.
+  #   a) Reads APP_VERSION from application.properties on main
+  #   b) Scans all .github/**  files for:
+  #        uses: qcom-it-627/edh-platform-github-action-template/...@v1.0.25
+  #      and replaces the tag portion with v<APP_VERSION>
+  #   c) Commits the changes back to main (if any files were updated)
+  #   d) Creates annotated tag  v<MAJOR>.<MINOR>.<PATCH>
+  #   e) Force-moves floating major tag  v<MAJOR>  to the same commit
+  # ============================================================================
+  release-tag:
+    name: Release Tag -- Update .github refs and push tags
+    if: |
+      github.event_name == 'pull_request' &&
+      github.event.action == 'closed' &&
+      github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      # -- 1. Checkout main with full history -----------------------------------
+      # GH_WORKFLOW_TOKEN is a PAT with 'repo' + 'workflow' scopes.
+      # GITHUB_TOKEN is blocked from pushing .github/workflows/** files.
+      # Setup: GitHub -> Settings -> Secrets and variables -> Actions
+      #        Name : GH_WORKFLOW_TOKEN
+      #        Value: <PAT with repo + workflow scopes>
+      - name: Checkout main branch
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.GH_WORKFLOW_TOKEN }}
+
+      # -- 2. Read APP_VERSION from application.properties on main -------------
+      - name: Read APP_VERSION from application.properties
+        id: read_version
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ ! -f "application.properties" ]; then
+            echo "::error::[FAILED] application.properties not found in repository root."
+            exit 1
+          fi
+
+          APP_VERSION=$(grep '^APP_VERSION=' application.properties \
+            | cut -d'=' -f2 \
+            | tr -d '[:space:]')
+
+          if [ -z "$APP_VERSION" ]; then
+            echo "::error::[FAILED] APP_VERSION key not found in application.properties."
+            exit 1
+          fi
+
+          # Strip -SNAPSHOT suffix
+          APP_VERSION_CLEAN="${APP_VERSION%-SNAPSHOT}"
+          APP_TAG="v${APP_VERSION_CLEAN}"
+
+          # Derive major version tag e.g. v1
+          APP_MAJOR=$(echo "$APP_VERSION_CLEAN" | cut -d'.' -f1)
+          MAJOR_TAG="v${APP_MAJOR}"
+
+          echo "=============================================================="
+          echo "  Release Tag Pipeline -- version resolution"
+          echo "  Raw APP_VERSION   : $APP_VERSION"
+          echo "  Clean APP_VERSION : $APP_VERSION_CLEAN"
+          echo "  Full tag          : $APP_TAG"
+          echo "  Major tag         : $MAJOR_TAG"
+          echo "=============================================================="
+
+          echo "app_version=${APP_VERSION}"               >> "$GITHUB_OUTPUT"
+          echo "app_version_clean=${APP_VERSION_CLEAN}"   >> "$GITHUB_OUTPUT"
+          echo "app_tag=${APP_TAG}"                       >> "$GITHUB_OUTPUT"
+          echo "major_tag=${MAJOR_TAG}"                   >> "$GITHUB_OUTPUT"
+
+      # -- 3. Guard: fail if the tag already exists -----------------------------
+      #      (safety net -- the PR check job should have caught this already)
+      - name: Guard -- tag must not already exist
+        shell: bash
+        env:
+          APP_TAG: ${{ steps.read_version.outputs.app_tag }}
+        run: |
+          set -euo pipefail
+
+          EXISTING_TAGS=$(git ls-remote --tags origin 2>/dev/null \
+            | awk '{print $2}' \
+            | sed 's|refs/tags/||' \
+            | sed 's|\^{}||' \
+            | sort -u)
+
+          if echo "$EXISTING_TAGS" | grep -qx "$APP_TAG"; then
+            echo "::error::[FAILED] Tag '$APP_TAG' already exists on remote."
+            echo "::error::   This should have been caught by the PR check."
+            echo "::error::   Please increment APP_VERSION in application.properties."
+            exit 1
+          fi
+
+          echo "[OK] Tag '$APP_TAG' does not exist -- proceeding."
+
+      # -- 4. Update all .github/** files: replace @<old-tag> with @<new-tag> ---
+      - name: Update action template tags in .github files
+        id: update_tags
+        shell: bash
+        env:
+          APP_TAG: ${{ steps.read_version.outputs.app_tag }}
+        run: |
+          set -euo pipefail
+
+          TARGET_ORG_REPO="qcom-it-627/edh-platform-github-action-template"
+          PATTERN="uses: ${TARGET_ORG_REPO}/"
+          UPDATED_FILES=()
+
+          echo "=============================================================="
+          echo "  Scanning .github/** for lines referencing:"
+          echo "    $PATTERN"
+          echo "  New tag: $APP_TAG"
+          echo "=============================================================="
+
+          # Find every file under .github (all subdirectories, all extensions)
+          while IFS= read -r -d '' FILE; do
+            # Check if the file contains any matching 'uses:' line
+            if grep -qE "uses: ${TARGET_ORG_REPO}/.*@" "$FILE" 2>/dev/null; then
+
+              echo ""
+              echo "  Processing: $FILE"
+
+              # Show matching lines BEFORE replacement
+              echo "  -- Before ----------------------------------------------"
+              grep -nE "uses: ${TARGET_ORG_REPO}/.*@" "$FILE" | while IFS= read -r line; do
+                echo "    $line"
+              done
+
+              # Replace the tag portion after @ on every matching line
+              # Matches:  uses: qcom-it-627/edh-platform-github-action-template/<anything>@v1.0.25
+              # Replaces: uses: qcom-it-627/edh-platform-github-action-template/<anything>@v1.0.25
+              sed -i -E \
+                "s|(uses: ${TARGET_ORG_REPO}/[^@]*)@[^[:space:]]+|\1@${APP_TAG}|g" \
+                "$FILE"
+
+              # Show matching lines AFTER replacement
+              echo "  -- After -----------------------------------------------"
+              grep -nE "uses: ${TARGET_ORG_REPO}/.*@" "$FILE" | while IFS= read -r line; do
+                echo "    $line"
+              done
+
+              UPDATED_FILES+=("$FILE")
+            fi
+          done < <(find .github -type f -print0)
+
+          echo ""
+          if [ "${#UPDATED_FILES[@]}" -eq 0 ]; then
+            echo "  No files required tag updates."
+            echo "files_updated=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "  Files updated (${#UPDATED_FILES[@]}):"
+            for f in "${UPDATED_FILES[@]}"; do
+              echo "    - $f"
+            done
+            echo "files_updated=true"  >> "$GITHUB_OUTPUT"
+
+            # Write the list of updated files for the commit step
+            printf '%s\n' "${UPDATED_FILES[@]}" > /tmp/updated_files.txt
+          fi
+
+          echo "=============================================================="
+
+      # -- 5. Commit updated .github files back to main -------------------------
+      - name: Commit updated .github files to main
+        if: steps.update_tags.outputs.files_updated == 'true'
+        shell: bash
+        env:
+          APP_TAG: ${{ steps.read_version.outputs.app_tag }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          # Stage only the files that were actually changed
+          while IFS= read -r FILE; do
+            git add "$FILE"
+          done < /tmp/updated_files.txt
+
+          # Only commit if there are staged changes
+          if git diff --cached --quiet; then
+            echo "No staged changes -- nothing to commit."
+          else
+            git commit -m "chore: update action template refs to ${APP_TAG} [skip ci]"
+
+            echo "  Pushing commit to main..."
+            git push origin main
+
+            echo "  [OK] Committed and pushed updated .github files to main."
+          fi
+
+      # -- 6. Create and push the full annotated tag  v<MAJOR>.<MINOR>.<PATCH> --
+      - name: Create and push full version tag
+        shell: bash
+        env:
+          APP_TAG:     ${{ steps.read_version.outputs.app_tag }}
+          APP_VERSION: ${{ steps.read_version.outputs.app_version_clean }}
+        run: |
+          set -euo pipefail
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          echo "=============================================================="
+          echo "  Creating annotated tag: $APP_TAG"
+          echo "  On commit            : $(git rev-parse HEAD)"
+          echo "=============================================================="
+
+          git tag -a "$APP_TAG" -m "Release ${APP_TAG}"
+          git push origin "$APP_TAG"
+
+          echo "  [OK] Tag '$APP_TAG' created and pushed."
+
+      # -- 7. Force-move the floating major tag  v<MAJOR>  to the same commit ---
+      # - name: Create / update floating major tag
+      #   shell: bash
+      #   env:
+      #     APP_TAG:   ${{ steps.read_version.outputs.app_tag }}
+      #     MAJOR_TAG: ${{ steps.read_version.outputs.major_tag }}
+      #   run: |
+      #     set -euo pipefail
+
+      #     echo "=============================================================="
+      #     echo "  Floating major tag: $MAJOR_TAG  ->  $APP_TAG"
+      #     echo "=============================================================="
+
+      #     # Delete the major tag locally (if it exists) then recreate it
+      #     git tag -d "$MAJOR_TAG" 2>/dev/null || true
+
+      #     # Create a lightweight tag pointing to the same commit as APP_TAG
+      #     git tag "$MAJOR_TAG" "$APP_TAG^{}"
+
+      #     # Force-push to remote (overwrites any existing major tag)
+      #     git push origin "$MAJOR_TAG" --force
+
+      #     echo "  [OK] Floating major tag '$MAJOR_TAG' now points to '$APP_TAG'."
+      #     echo "=============================================================="
+      #     echo ""
+      #     echo "  Release summary"
+      #     echo "  ----------------------------------------------------------"
+      #     echo "  Full tag    : $APP_TAG"
+      #     echo "  Major tag   : $MAJOR_TAG  (floating, force-updated)"
+      #     echo "  Commit SHA  : $(git rev-parse HEAD)"
+      #     echo "  Pushed to   : main"
+      #     echo "  ----------------------------------------------------------"
