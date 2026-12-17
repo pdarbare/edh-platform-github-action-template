@@ -40,7 +40,7 @@ runs:
     - name: Export framework version from requirements.json
       if: inputs.mode == 'framework'
       shell: bash
-      run: bash "${GITHUB_ACTION_PATH}/export-framework-version.sh"
+      run: bash "${GITHUB_ACTION_PATH}/../dab-prepare/export-framework-version.sh"
 
     - name: Databricks bundle validate and summary
       if: inputs.mode == 'validate'

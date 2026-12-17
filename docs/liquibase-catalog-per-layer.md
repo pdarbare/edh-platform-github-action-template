@@ -43,7 +43,7 @@ A repo that has no `layerCatalogs` key behaves exactly as before. If none of the
 
 ## What it changes
 
-- `databricks-build-pipeline.yml` and `databricks-deploy-pipeline.yml` (both Liquibase blocks of the deploy workflow): the `%%%catalog%%%` placeholder of
+- `dbx-build-pipeline.yml` and `dbx-deploy-pipeline.yml` (both Liquibase blocks of the deploy workflow): the `%%%catalog%%%` placeholder of
   `cicd/pipelines/liquibase_template.properties` is filled per changelog, in the loop that already writes one `.properties` file per changelog.
 - `ConnCatalog` therefore becomes the layer's catalog, and the tracking tables are created in `<catalog>.<schema>` of that catalog.
 - SQL scripts still name their objects with full names (`catalog_${environment}.schema.object`), so where the objects are created does not change.

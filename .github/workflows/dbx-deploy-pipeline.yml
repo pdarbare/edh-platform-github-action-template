@@ -1,4 +1,5 @@
 name: DBX Deploy Pipeline
+
 on:
   workflow_call:
     inputs:
@@ -69,23 +70,57 @@ jobs:
         with:
           fetch-depth: 0
 
-      - id: deploy_setup
-        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/deploy-setup@v1.0.25
+      # 1. Resolve version and run checks 1 to 3
+      - name: Resolve app_source and deploy version
+        id: resolve_version
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/deploy-resolve-version@refactor/unified-dbx-cicd
         with:
           mode: prepare
-          asset_type: ${{ inputs.asset_type }}
           app_source: ${{ inputs.app_source }}
           target_env: ${{ inputs.target_env }}
           chain_env: ${{ inputs.chain_env }}
+          allow_snapshot: ${{ inputs.asset_type == 'databricks' && 'true' || 'false' }}
 
+      - name: "[Check 1] Validate trigger branch matches target environment"
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/deploy-resolve-version@refactor/unified-dbx-cicd
+        with:
+          mode: check1
+          target_env: ${{ inputs.target_env }}
+
+      - name: "[Check 2] Validate tag exists on remote"
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/deploy-resolve-version@refactor/unified-dbx-cicd
+        with:
+          mode: check2
+          target_env: ${{ inputs.target_env }}
+
+      - name: "[Check 3] Validate app_source version against application.properties"
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/deploy-resolve-version@refactor/unified-dbx-cicd
+        with:
+          mode: check3
+          target_env: ${{ inputs.target_env }}
+
+      - name: Resolve environment config
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/deploy-resolve-version@refactor/unified-dbx-cicd
+        with:
+          mode: ${{ inputs.asset_type == 'databricks' && 'env' || 'env-simple' }}
+          target_env: ${{ inputs.target_env }}
+
+      - name: Resolve Databricks secret context
+        id: databricks_context
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/deploy-resolve-version@refactor/unified-dbx-cicd
+        with:
+          mode: secrets
+          target_env: ${{ inputs.target_env }}
+
+      # 2. Auth
       - name: Configure Databricks
-        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/configure-databricks@v1.0.25
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/configure-databricks@refactor/unified-dbx-cicd
         with:
           target_env: ${{ inputs.target_env }}
           profile: DEFAULT
         env:
-          DATABRICKS_CLIENT_ID:     ${{ secrets[format('EDH_DBXWF_{0}_{1}_CLIENT_ID',     steps.deploy_setup.outputs.domain_upper, steps.deploy_setup.outputs.env_upper)] }}
-          DATABRICKS_CLIENT_SECRET: ${{ secrets[format('EDH_DBXWF_{0}_{1}_CLIENT_SECRET', steps.deploy_setup.outputs.domain_upper, steps.deploy_setup.outputs.env_upper)] }}
+          DATABRICKS_CLIENT_ID:     ${{ secrets[format('EDH_DBXWF_{0}_{1}_CLIENT_ID',     steps.databricks_context.outputs.domain_upper, steps.databricks_context.outputs.env_upper)] }}
+          DATABRICKS_CLIENT_SECRET: ${{ secrets[format('EDH_DBXWF_{0}_{1}_CLIENT_SECRET', steps.databricks_context.outputs.domain_upper, steps.databricks_context.outputs.env_upper)] }}
 
       - name: Configure AWS Credentials via Role Chaining
         uses: aws-actions/configure-aws-credentials@v4
@@ -94,14 +129,54 @@ jobs:
           role-chaining: false
           aws-region: us-west-2
 
-      - uses: qcom-it-627/edh-platform-github-action-template/.github/actions/deploy-bundle@v1.0.25
+      # 3. Checkout tag and retrieve the published bundle
+      - name: Checkout tag
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/deploy-dab@refactor/unified-dbx-cicd
         with:
-          mode: prepare
-          asset_type: ${{ inputs.asset_type }}
+          mode: checkout
+
+      - name: Retrieve Databricks Asset Bundle from S3
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/deploy-dab@refactor/unified-dbx-cicd
+        with:
+          mode: retrieve
+
+      - name: Download requirements
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/deploy-dab@refactor/unified-dbx-cicd
+        with:
+          mode: requirements
+
+      - name: Export framework version from requirements.json
+        if: inputs.asset_type == 'databricks'
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/deploy-dab@refactor/unified-dbx-cicd
+        with:
+          mode: framework
+
+      # 4. Liquibase plan, only for databricks
+      - name: Generate Liquibase properties
+        if: inputs.asset_type == 'databricks' && inputs.liquibase_action != '' && inputs.liquibase_action != 'skip'
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/liquibase-run@refactor/unified-dbx-cicd
+        with:
+          stage: deploy
+          mode: setup
           target_env: ${{ inputs.target_env }}
-          liquibase_action: ${{ inputs.liquibase_action }}
           liquibase_release_type: ${{ inputs.liquibase_release_type }}
 
+      - name: Liquibase plan
+        if: inputs.asset_type == 'databricks' && inputs.liquibase_action == 'deploy'
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/liquibase-run@refactor/unified-dbx-cicd
+        with:
+          stage: deploy
+          mode: plan
+          target_env: ${{ inputs.target_env }}
+
+      # 5. Validate
+      - name: Databricks bundle validate and summary
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/deploy-dab@refactor/unified-dbx-cicd
+        with:
+          mode: validate
+          target_env: ${{ inputs.target_env }}
+
+  # 6. PRD approval gate
   await-approval:
     name: Await Approval -> ${{ inputs.target_env }}
     needs: prepare
@@ -112,7 +187,7 @@ jobs:
       name: ${{ inputs.target_env }}-approver
     steps:
       - name: Approval granted
-        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/deploy-dab@v1.0.25
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/deploy-dab@refactor/unified-dbx-cicd
         with:
           mode: approval
           target_env: ${{ inputs.target_env }}
@@ -135,27 +210,42 @@ jobs:
 
       - name: Check for parallel deployments
         if: inputs.dry_run != 'true'
-        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/deploy-dab@v1.0.25
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/deploy-dab@refactor/unified-dbx-cicd
         with:
           mode: parallel
           target_env: ${{ inputs.target_env }}
 
-      - id: deploy_setup
-        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/deploy-setup@v1.0.25
+      # 1. Resolve version
+      - name: Resolve app_source for deploy job
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/deploy-resolve-version@refactor/unified-dbx-cicd
         with:
-          mode: deploy
-          asset_type: ${{ inputs.asset_type }}
+          mode: deploy-job
           app_source: ${{ inputs.app_source }}
           target_env: ${{ inputs.target_env }}
+          allow_snapshot: ${{ inputs.asset_type == 'databricks' && 'true' || 'false' }}
 
+      - name: Resolve environment config
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/deploy-resolve-version@refactor/unified-dbx-cicd
+        with:
+          mode: ${{ inputs.asset_type == 'databricks' && 'env' || 'env-simple' }}
+          target_env: ${{ inputs.target_env }}
+
+      - name: Resolve Databricks secret context
+        id: databricks_context
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/deploy-resolve-version@refactor/unified-dbx-cicd
+        with:
+          mode: secrets
+          target_env: ${{ inputs.target_env }}
+
+      # 2. Auth
       - name: Configure Databricks
-        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/configure-databricks@v1.0.25
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/configure-databricks@refactor/unified-dbx-cicd
         with:
           target_env: ${{ inputs.target_env }}
           profile: DEFAULT
         env:
-          DATABRICKS_CLIENT_ID:     ${{ secrets[format('EDH_DBXWF_{0}_{1}_CLIENT_ID',     steps.deploy_setup.outputs.domain_upper, steps.deploy_setup.outputs.env_upper)] }}
-          DATABRICKS_CLIENT_SECRET: ${{ secrets[format('EDH_DBXWF_{0}_{1}_CLIENT_SECRET', steps.deploy_setup.outputs.domain_upper, steps.deploy_setup.outputs.env_upper)] }}
+          DATABRICKS_CLIENT_ID:     ${{ secrets[format('EDH_DBXWF_{0}_{1}_CLIENT_ID',     steps.databricks_context.outputs.domain_upper, steps.databricks_context.outputs.env_upper)] }}
+          DATABRICKS_CLIENT_SECRET: ${{ secrets[format('EDH_DBXWF_{0}_{1}_CLIENT_SECRET', steps.databricks_context.outputs.domain_upper, steps.databricks_context.outputs.env_upper)] }}
 
       - name: Configure AWS Credentials via Role Chaining
         uses: aws-actions/configure-aws-credentials@v4
@@ -164,23 +254,96 @@ jobs:
           role-chaining: false
           aws-region: us-west-2
 
-      - uses: qcom-it-627/edh-platform-github-action-template/.github/actions/deploy-bundle@v1.0.25
+      # 3. Checkout tag and retrieve the published bundle
+      - name: Checkout tag
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/deploy-dab@refactor/unified-dbx-cicd
+        with:
+          mode: checkout
+
+      - name: Retrieve Databricks Asset Bundle from S3
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/deploy-dab@refactor/unified-dbx-cicd
+        with:
+          mode: retrieve
+
+      - name: Download requirements
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/deploy-dab@refactor/unified-dbx-cicd
+        with:
+          mode: requirements
+
+      - name: Export framework version from requirements.json
+        if: inputs.asset_type == 'databricks'
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/deploy-dab@refactor/unified-dbx-cicd
+        with:
+          mode: framework
+
+      # 4. Liquibase apply, only for databricks
+      - name: Generate Liquibase properties
+        if: inputs.asset_type == 'databricks' && inputs.liquibase_action != '' && inputs.liquibase_action != 'skip'
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/liquibase-run@refactor/unified-dbx-cicd
+        with:
+          stage: deploy
+          mode: setup
+          target_env: ${{ inputs.target_env }}
+          liquibase_release_type: ${{ inputs.liquibase_release_type }}
+
+      - name: Liquibase release locks
+        if: inputs.asset_type == 'databricks' && inputs.liquibase_action == 'releaselocks'
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/liquibase-run@refactor/unified-dbx-cicd
+        with:
+          stage: deploy
+          mode: releaselocks
+          target_env: ${{ inputs.target_env }}
+          dry_run: ${{ inputs.dry_run }}
+
+      - name: Liquibase deploy
+        if: inputs.asset_type == 'databricks' && inputs.liquibase_action == 'deploy'
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/liquibase-run@refactor/unified-dbx-cicd
+        with:
+          stage: deploy
+          mode: deploy
+          target_env: ${{ inputs.target_env }}
+          dry_run: ${{ inputs.dry_run }}
+
+      - name: Liquibase rollback
+        if: inputs.asset_type == 'databricks' && inputs.liquibase_action == 'rollback'
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/liquibase-run@refactor/unified-dbx-cicd
+        with:
+          stage: deploy
+          mode: rollback
+          target_env: ${{ inputs.target_env }}
+          dry_run: ${{ inputs.dry_run }}
+          liquibase_rollback_layer: ${{ inputs.liquibase_rollback_layer }}
+          liquibase_rollback_schema: ${{ inputs.liquibase_rollback_schema }}
+          liquibase_rollback_changeset: ${{ inputs.liquibase_rollback_changeset }}
+
+      # 5. Deploy
+      - name: Patch databricks.yml placeholders
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/deploy-dab@refactor/unified-dbx-cicd
+        with:
+          mode: patch
+
+      - name: Clear stale deploy lock
+        if: inputs.asset_type != 'databricks' || inputs.liquibase_action == 'deploy' || inputs.liquibase_action == 'skip' || inputs.liquibase_action == ''
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/deploy-dab@refactor/unified-dbx-cicd
+        with:
+          mode: lock
+          target_env: ${{ inputs.target_env }}
+          dry_run: ${{ inputs.dry_run }}
+
+      - name: Deploy Databricks Asset Bundle
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/deploy-dab@refactor/unified-dbx-cicd
         with:
           mode: deploy
           asset_type: ${{ inputs.asset_type }}
           target_env: ${{ inputs.target_env }}
-          liquibase_action: ${{ inputs.liquibase_action }}
-          liquibase_release_type: ${{ inputs.liquibase_release_type }}
-          liquibase_rollback_layer: ${{ inputs.liquibase_rollback_layer }}
-          liquibase_rollback_schema: ${{ inputs.liquibase_rollback_schema }}
-          liquibase_rollback_changeset: ${{ inputs.liquibase_rollback_changeset }}
           dry_run: ${{ inputs.dry_run }}
           debug_mode: ${{ inputs.debug_mode }}
           dab_force_deploy: ${{ inputs.dab_force_deploy }}
 
+      # 7. Summary and optional chain deploy
       - name: Deployment summary
         if: always()
-        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/pipeline-summary@v1.0.25
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/pipeline-summary@refactor/unified-dbx-cicd
         with:
           mode: deploy
           asset_type: ${{ inputs.asset_type }}
@@ -197,7 +360,7 @@ jobs:
           ASSET_TYPE: ${{ inputs.asset_type }}
         with:
           script: |
-            const workflowId = `${process.env.ASSET_TYPE}-deploy-pipeline.yml`;
+            const workflowId = 'dbx-deploy-pipeline.yml';
             const inputs = {
                 target_env:       '${{ inputs.chain_env }}',
                 app_source:       process.env.DEPLOY_VERSION || process.env.APP_SOURCE,

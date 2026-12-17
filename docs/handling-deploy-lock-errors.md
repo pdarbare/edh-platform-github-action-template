@@ -23,14 +23,12 @@ An old timestamp usually means the lock is stale (left behind).
 
 ## Automatic fix in the pipeline
 
-The `deploy` job in `databricks-deploy-pipeline.yml` has a step called
+The `deploy` job in `dbx-deploy-pipeline.yml` has a step called
 **Clear stale deploy lock**. It runs before **Deploy Databricks Asset Bundle**
 when `liquibase_action` is `deploy`. It is skipped on a dry run.
 
-The same step (and **Check for parallel deployments** below) is also in
-`app-deploy-pipeline.yml`, `dashboard-deploy-pipeline.yml` and
-`genie-deploy-pipeline.yml`. Those workflows have no `liquibase_action` input,
-so in them the step runs on every non-dry-run deploy.
+For `app`, `dashboard`, and `genie`, callers leave `liquibase_action` at
+`skip`, so the step runs on every non-dry-run deploy.
 
 It looks for `<state_path>/deploy.lock` and then:
 

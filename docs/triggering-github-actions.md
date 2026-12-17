@@ -2,7 +2,7 @@
 
 This document explains the two ways to trigger the pipelines in this repository -- **automatically via branch push** and **manually via the GitHub Actions UI**.
 
-The same branch and promotion rules apply to all four Databricks assets: `databricks`, `dashboard`, `genie`, and `app`. Application repos call the matching wrapper, for example `dashboard-build-pipeline.yml`. See [README.md](../README.md) for caller YAML.
+The same branch and promotion rules apply to all four Databricks assets: `databricks`, `dashboard`, `genie`, and `app`. Application repos call `dbx-build-pipeline.yml` and `dbx-deploy-pipeline.yml` and pass `asset_type`. See [README.md](../README.md) for caller YAML, the remaining action list, and the build and deploy step order.
 
 ---
 
@@ -29,11 +29,15 @@ Developer pushes to feature/my-feature
 Caller workflow fires (push event)
         |
 Asset Build Pipeline runs:
-  [+] Validate version
-  [+] SonarQube scan
-  [+] DAB local deploy
-  [+] Liquibase changelog generation   (databricks assets only)
-  [+] Liquibase deploy / rollback      (databricks assets only, if liquibase_action != skip)
+  1. Metadata and branch policy
+  2. Version check
+  3. Config validation and SonarQube
+  4. Databricks auth and bundle prepare
+  5. Local deploy or destroy
+  6. Liquibase, only for asset_type=databricks
+  7. Publish and tag
+  8. Summary
+  9. Auto-deploy jobs for DEV, TST, STG, PRD
 ```
 
 ### Branch to Environment auto-chain
@@ -129,6 +133,16 @@ liquibase_rollback_changeset: delete-me_silver_demand_planning_1.3_200_653_1
 ```
 
 ---
+
+## Deploy Pipeline -- Step Order
+
+1. Resolve version and run checks 1 to 3
+2. Auth
+3. Checkout tag and retrieve the published bundle
+4. Liquibase plan or apply, only for `asset_type=databricks`
+5. Validate or deploy
+6. PRD approval gate
+7. Summary and optional chain deploy
 
 ## Deploy Pipeline -- Manual Trigger Inputs
 

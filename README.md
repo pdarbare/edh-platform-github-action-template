@@ -2,16 +2,16 @@
 
 This repository is the shared GitHub Actions CI/CD library for Databricks assets.
 
-Application repositories keep only thin caller workflows. Those callers start a wrapper in this repository. The wrapper then runs the shared build or deploy pipeline for that asset type.
+Application repositories keep only thin caller workflows. Those callers start the shared build or deploy pipeline in this repository and pass `asset_type`.
 
 ## Databricks assets
 
-| Asset type | What it deploys | Build wrapper | Deploy wrapper |
-|---|---|---|---|
-| `databricks` | Jobs, notebooks, DLT, Liquibase schemas | `databricks-build-pipeline.yml` | `databricks-deploy-pipeline.yml` |
-| `dashboard` | Databricks dashboards | `dashboard-build-pipeline.yml` | `dashboard-deploy-pipeline.yml` |
-| `genie` | Databricks Genie spaces | `genie-build-pipeline.yml` | `genie-deploy-pipeline.yml` |
-| `app` | Databricks Apps | `app-build-pipeline.yml` | `app-deploy-pipeline.yml` |
+| Asset type | What it deploys | `asset_type` |
+|---|---|---|
+| `databricks` | Jobs, notebooks, DLT, Liquibase schemas | `databricks` |
+| `dashboard` | Databricks dashboards | `dashboard` |
+| `genie` | Databricks Genie spaces | `genie` |
+| `app` | Databricks Apps | `app` |
 
 All four assets use Databricks Asset Bundles (`databricks.yml`). They share the same versioning, SonarQube, S3 artifact, and environment promotion rules.
 
@@ -27,24 +27,47 @@ Asset-specific extras:
 Application repo caller
         |
         v
-Wrapper workflow in this repo
-  dashboard-build-pipeline.yml
-  genie-build-pipeline.yml
-  app-build-pipeline.yml
-  databricks-build-pipeline.yml
-        |
-        v
-Shared implementation
-  dbx-build-pipeline.yml   -> dbx-deploy-pipeline.yml
+dbx-build-pipeline.yml   -> dbx-deploy-pipeline.yml
 ```
 
-Shared composite actions live under `.github/actions/`:
+Shared workflows:
 
-- `ci-metadata`, `pr-merge-policy`, `resolve-version-check`, `sonar-scan`
-- `dab-prepare`, `dab-local`, `publish-artifact`, `pipeline-summary`
-- `deploy-resolve-version`, `deploy-setup`, `deploy-dab`, `deploy-bundle`, `liquibase-run`
+- [`.github/workflows/dbx-build-pipeline.yml`](.github/workflows/dbx-build-pipeline.yml)
+- [`.github/workflows/dbx-deploy-pipeline.yml`](.github/workflows/dbx-deploy-pipeline.yml)
 
-Keep calling the wrapper filenames from application repos. Do not call `dbx-build-pipeline.yml` or `dbx-deploy-pipeline.yml` directly.
+Reusable actions under `.github/actions/`:
+
+- `ci-metadata`, `pr-merge-policy`, `validate-version`
+- `validate-databricks-configurations`, `validate-job-configuration`, `sonar-scan`
+- `framework-build`, `configure-databricks`, `dab-prepare`, `dab-local`
+- `liquibase-changelog-creation`, `liquibase-run`, `publish-artifact`
+- `deploy-resolve-version`, `deploy-dab`, `pipeline-summary`
+
+On this refactor branch those actions are loaded from `pdarbare/edh-platform-github-action-template` at `refactor/unified-dbx-cicd`.
+
+### Build step order
+
+1. Metadata and branch policy
+2. Version check
+3. Config validation and SonarQube
+4. Databricks auth and bundle prepare
+5. Local deploy or destroy
+6. Liquibase, only for `asset_type=databricks`
+7. Publish and tag
+8. Summary
+9. Auto-deploy jobs for DEV, TST, STG, PRD
+
+### Deploy step order
+
+1. Resolve version and run checks 1 to 3
+2. Auth
+3. Checkout tag and retrieve the published bundle
+4. Liquibase plan or apply, only for `asset_type=databricks`
+5. Validate or deploy
+6. PRD approval gate
+7. Summary and optional chain deploy
+
+Call `dbx-build-pipeline.yml` and `dbx-deploy-pipeline.yml` from application repos. Pass `asset_type` as `databricks`, `dashboard`, `genie`, or `app`.
 
 A sample bundle for local and personal GitHub testing lives in [`examples/e2e-sample`](examples/e2e-sample). Use the **E2E Sample Deploy** and **E2E Sample Sonar** workflows on this repository. Do not create a second GitHub repo for that sample.
 
@@ -54,7 +77,7 @@ Create two caller files in the application repository.
 
 Replace `<asset>` with `databricks`, `dashboard`, `genie`, or `app`.
 
-### 1. Build caller -- `.github/workflows/<asset>-build.yml`
+### 1. Build caller -- `.github/workflows/dbx-build.yml`
 
 ```yaml
 name: Build
@@ -83,8 +106,9 @@ on:
 
 jobs:
   build:
-    uses: qcom-it-627/edh-platform-github-action-template/.github/workflows/<asset>-build-pipeline.yml@main
+    uses: pdarbare/edh-platform-github-action-template/.github/workflows/dbx-build-pipeline.yml@refactor/unified-dbx-cicd
     with:
+      asset_type: <asset>
       runner: org-arc-runner-set
       destroy_dab: ${{ inputs.DESTROY_DAB || false }}
       target_env: dev
@@ -95,12 +119,13 @@ jobs:
 Example for a dashboard repo:
 
 ```yaml
-uses: qcom-it-627/edh-platform-github-action-template/.github/workflows/dashboard-build-pipeline.yml@main
+with:
+  asset_type: dashboard
 ```
 
-### 2. Deploy caller -- `.github/workflows/<asset>-deploy-pipeline.yml`
+### 2. Deploy caller -- `.github/workflows/dbx-deploy-pipeline.yml`
 
-The deploy caller filename must match the wrapper name. Chain deploys dispatch this file in the application repo.
+The deploy caller filename must be `dbx-deploy-pipeline.yml`. Chain deploys dispatch this file in the application repo.
 
 ```yaml
 name: Deploy
@@ -143,8 +168,9 @@ on:
 
 jobs:
   deploy:
-    uses: qcom-it-627/edh-platform-github-action-template/.github/workflows/<asset>-deploy-pipeline.yml@main
+    uses: pdarbare/edh-platform-github-action-template/.github/workflows/dbx-deploy-pipeline.yml@refactor/unified-dbx-cicd
     with:
+      asset_type: <asset>
       runner: ${{ inputs.runner }}
       app_source: ${{ inputs.app_source }}
       target_env: ${{ inputs.target_env }}
@@ -238,6 +264,6 @@ Required access:
 
 ## Versioning
 
-Application repos should call this library with `@main` after a release is published. Immutable tags such as `v1.0.25` remain available for rollback.
+On this refactor branch, application repos should call `pdarbare/edh-platform-github-action-template` at `refactor/unified-dbx-cicd`. After a release is published they can pin `@main` or an immutable tag.
 
 See [docs/versioning-and-tagging.md](docs/versioning-and-tagging.md) and [docs/triggering-github-actions.md](docs/triggering-github-actions.md).

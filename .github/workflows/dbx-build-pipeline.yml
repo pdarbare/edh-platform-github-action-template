@@ -1,4 +1,5 @@
 name: DBX Build Pipeline
+
 on:
   workflow_call:
     inputs:
@@ -62,9 +63,9 @@ jobs:
     timeout-minutes: 15
     environment: ${{ inputs.target_env }}
     outputs:
-      app_version:      ${{ steps.version_check.outputs.app_version }}
+      app_version:      ${{ steps.validate_version.outputs.app_version }}
       short_sha:        ${{ steps.meta.outputs.short_sha }}
-      is_snapshot:      ${{ steps.version_check.outputs.is_snapshot }}
+      is_snapshot:      ${{ steps.validate_version.outputs.is_snapshot }}
       stg_chain_deploy: ${{ steps.meta.outputs.stg_chain_deploy }}
       framework_build:  ${{ steps.meta.outputs.framework_build }}
     steps:
@@ -72,8 +73,9 @@ jobs:
         with:
           fetch-depth: 0
 
+      # 1. Metadata and branch policy
       - id: meta
-        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/ci-metadata@v1.0.25
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/ci-metadata@refactor/unified-dbx-cicd
         with:
           destroy_dab: ${{ inputs.destroy_dab }}
           sonar_only: ${{ inputs.sonar_only }}
@@ -83,32 +85,24 @@ jobs:
 
       - name: PR merge policy check
         if: steps.meta.outputs.run_pr_policy == 'true'
-        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/pr-merge-policy@v1.0.25
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/pr-merge-policy@refactor/unified-dbx-cicd
 
+      # 2. Version check
       - name: Validate Branch and Version
         id: validate_version
-        if: steps.meta.outputs.run_validate_version == 'true'
-        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/validate-version@v1.0.25
-
-      - name: Resolve version check outputs
-        id: version_check
         if: steps.meta.outputs.ci_event == 'true'
-        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/resolve-version-check@v1.0.25
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/validate-version@refactor/unified-dbx-cicd
         with:
-          is_snapshot: ${{ steps.validate_version.outputs.is_snapshot }}
-          tag_exists: ${{ steps.validate_version.outputs.tag_exists }}
-          app_version: ${{ steps.validate_version.outputs.app_version }}
-          app_tag: ${{ steps.validate_version.outputs.app_tag }}
-          artifact_version: ${{ steps.validate_version.outputs.artifact_version }}
-          artifact_tag: ${{ steps.validate_version.outputs.artifact_tag }}
+          run_checks: ${{ steps.meta.outputs.run_validate_version }}
 
+      # 3. Config validation and SonarQube
       - name: Validate Databricks Configurations
         if: steps.meta.outputs.ci_event == 'true' && steps.meta.outputs.is_feature == 'true'
-        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/validate-databricks-configurations@v1.0.25
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/validate-databricks-configurations@refactor/unified-dbx-cicd
 
       - name: SonarQube Scan
         if: steps.meta.outputs.run_sonar == 'true'
-        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/sonar-scan@v1.0.25
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/sonar-scan@refactor/unified-dbx-cicd
         with:
           sonar_token: ${{ secrets.EDH_SONAR_TOKEN }}
 
@@ -119,37 +113,38 @@ jobs:
           steps.meta.outputs.framework_build == 'yes' &&
           (
             steps.meta.outputs.is_feature == 'true' ||
-            (steps.meta.outputs.is_publish == 'true' && steps.version_check.outputs.tag_exists == 'false')
+            (steps.meta.outputs.is_publish == 'true' && steps.validate_version.outputs.tag_exists == 'false')
           )
-        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/framework-build@v1.0.25
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/framework-build@refactor/unified-dbx-cicd
         with:
-          app_version: ${{ steps.version_check.outputs.app_version || env.APP_VERSION }}
+          app_version: ${{ steps.validate_version.outputs.app_version || env.APP_VERSION }}
 
       - name: Resolve notification check scope
         id: notif_scope
         if: steps.meta.outputs.is_databricks == 'true'
-        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/dab-prepare@v1.0.25
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/dab-prepare@refactor/unified-dbx-cicd
         with:
           target_env: ${{ inputs.target_env }}
           mode: notif
 
       - name: Job Configuration Validation(Tag.yml and Notification.yml)
         if: steps.meta.outputs.run_job_validation == 'true'
-        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/validate-job-configuration@v1.0.25
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/validate-job-configuration@refactor/unified-dbx-cicd
         with:
           check_notifications: ${{ steps.notif_scope.outputs.check }}
 
+      # 4. Databricks auth and bundle prepare
       - name: Resolve Databricks secret context
         id: databricks_context
         if: steps.meta.outputs.auth_event == 'true' && steps.meta.outputs.sonar_only != 'true'
-        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/dab-prepare@v1.0.25
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/dab-prepare@refactor/unified-dbx-cicd
         with:
           target_env: ${{ inputs.target_env }}
           mode: secrets
 
       - name: Configure Databricks
         if: steps.meta.outputs.auth_event == 'true' && steps.meta.outputs.sonar_only != 'true'
-        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/configure-databricks@v1.0.25
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/configure-databricks@refactor/unified-dbx-cicd
         with:
           target_env: ${{ inputs.target_env }}
           profile: DEFAULT
@@ -167,31 +162,33 @@ jobs:
 
       - name: Prepare bundle
         if: steps.meta.outputs.auth_event == 'true' && steps.meta.outputs.sonar_only != 'true'
-        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/dab-prepare@v1.0.25
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/dab-prepare@refactor/unified-dbx-cicd
         with:
           target_env: ${{ inputs.target_env }}
           mode: prepare
           generate_bundle_name: ${{ steps.meta.outputs.destroy_only != 'true' && 'true' || 'false' }}
           export_framework_version: ${{ steps.meta.outputs.is_databricks == 'true' && 'true' || 'false' }}
 
+      # 5. Local deploy or destroy
       - name: DAB local deploy
         if: steps.meta.outputs.ci_event == 'true' && steps.meta.outputs.is_feature == 'true'
-        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/dab-local@v1.0.25
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/dab-local@refactor/unified-dbx-cicd
         with:
           asset_type: ${{ inputs.asset_type }}
           mode: deploy
 
       - name: DAB local destroy
         if: steps.meta.outputs.auth_event == 'true' && steps.meta.outputs.sonar_only != 'true'
-        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/dab-local@v1.0.25
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/dab-local@refactor/unified-dbx-cicd
         with:
           asset_type: ${{ inputs.asset_type }}
           mode: destroy
           destroy_dab: ${{ inputs.destroy_dab }}
 
+      # 6. Liquibase, only for databricks
       - name: Liquibase Changelog File Creation
         if: steps.meta.outputs.is_databricks == 'true' && steps.meta.outputs.ci_event == 'true' && steps.meta.outputs.is_feature == 'true'
-        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/liquibase-changelog-creation@v1.0.25
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/liquibase-changelog-creation@refactor/unified-dbx-cicd
         env:
           BRANCH_NAME:     ${{ env.BRANCH_NAME }}
           APP_VERSION:     ${{ env.APP_VERSION }}
@@ -203,7 +200,7 @@ jobs:
 
       - name: Prepare Liquibase
         if: steps.meta.outputs.run_liquibase == 'true'
-        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/liquibase-run@v1.0.25
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/liquibase-run@refactor/unified-dbx-cicd
         with:
           stage: build
           mode: setup
@@ -211,7 +208,7 @@ jobs:
 
       - name: Run Liquibase
         if: steps.meta.outputs.run_liquibase == 'true'
-        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/liquibase-run@v1.0.25
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/liquibase-run@refactor/unified-dbx-cicd
         with:
           stage: build
           mode: ${{ inputs.liquibase_action }}
@@ -220,14 +217,15 @@ jobs:
           liquibase_rollback_schema: ${{ inputs.liquibase_rollback_schema }}
           liquibase_rollback_changeset: ${{ inputs.liquibase_rollback_changeset }}
 
+      # 7. Publish and tag
       - name: Build Artifacts
         id: build_artifacts
         if: |
           steps.meta.outputs.ci_event == 'true' &&
           steps.meta.outputs.is_publish == 'true' &&
-          steps.version_check.outputs.is_snapshot == 'false' &&
-          steps.version_check.outputs.tag_exists  == 'false'
-        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/publish-artifact@v1.0.25
+          steps.validate_version.outputs.is_snapshot == 'false' &&
+          steps.validate_version.outputs.tag_exists  == 'false'
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/publish-artifact@refactor/unified-dbx-cicd
         with:
           mode: build
 
@@ -237,58 +235,60 @@ jobs:
           steps.meta.outputs.ci_event == 'true' &&
           steps.meta.outputs.framework_build == 'yes' &&
           steps.meta.outputs.is_main == 'true' &&
-          steps.version_check.outputs.is_snapshot == 'false' &&
-          steps.version_check.outputs.tag_exists  == 'false'
-        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/publish-artifact@v1.0.25
+          steps.validate_version.outputs.is_snapshot == 'false' &&
+          steps.validate_version.outputs.tag_exists  == 'false'
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/publish-artifact@refactor/unified-dbx-cicd
         with:
           mode: framework
-          app_version: ${{ steps.version_check.outputs.app_version }}
+          app_version: ${{ steps.validate_version.outputs.app_version }}
 
       - name: Publish Artifacts
         id: publish_artifacts
         if: |
           steps.meta.outputs.ci_event == 'true' &&
           steps.meta.outputs.is_publish == 'true' &&
-          steps.version_check.outputs.is_snapshot == 'false' &&
-          steps.version_check.outputs.tag_exists  == 'false'
-        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/publish-artifact@v1.0.25
+          steps.validate_version.outputs.is_snapshot == 'false' &&
+          steps.validate_version.outputs.tag_exists  == 'false'
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/publish-artifact@refactor/unified-dbx-cicd
         with:
           mode: publish
-          artifact_tag: ${{ steps.version_check.outputs.artifact_tag }}
+          artifact_tag: ${{ steps.validate_version.outputs.artifact_tag }}
 
       - name: Version Code
         id: version_code
         if: |
           steps.meta.outputs.ci_event == 'true' &&
           steps.meta.outputs.is_publish == 'true' &&
-          steps.version_check.outputs.is_snapshot == 'false' &&
-          steps.version_check.outputs.tag_exists  == 'false'
-        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/publish-artifact@v1.0.25
+          steps.validate_version.outputs.is_snapshot == 'false' &&
+          steps.validate_version.outputs.tag_exists  == 'false'
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/publish-artifact@refactor/unified-dbx-cicd
         with:
           mode: tag
-          app_tag: ${{ steps.version_check.outputs.app_tag }}
-          artifact_tag: ${{ steps.version_check.outputs.artifact_tag }}
+          app_tag: ${{ steps.validate_version.outputs.app_tag }}
+          artifact_tag: ${{ steps.validate_version.outputs.artifact_tag }}
 
+      # 8. Summary
       - name: Build Summary
         if: always() && env.DESTROY_ONLY != 'true'
-        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/pipeline-summary@v1.0.25
+        uses: pdarbare/edh-platform-github-action-template/.github/actions/pipeline-summary@refactor/unified-dbx-cicd
         with:
           mode: build
           asset_type: ${{ inputs.asset_type }}
           target_env: ${{ inputs.target_env }}
           event_name: ${{ inputs.caller_event_name || github.event_name }}
           sonar_only: ${{ inputs.sonar_only }}
-          app_version: ${{ steps.version_check.outputs.app_version }}
-          app_tag: ${{ steps.version_check.outputs.app_tag }}
-          artifact_version: ${{ steps.version_check.outputs.artifact_version }}
-          artifact_tag: ${{ steps.version_check.outputs.artifact_tag }}
-          is_snapshot: ${{ steps.version_check.outputs.is_snapshot }}
-          tag_exists: ${{ steps.version_check.outputs.tag_exists }}
+          app_version: ${{ steps.validate_version.outputs.app_version }}
+          app_tag: ${{ steps.validate_version.outputs.app_tag }}
+          artifact_version: ${{ steps.validate_version.outputs.artifact_version }}
+          artifact_tag: ${{ steps.validate_version.outputs.artifact_tag }}
+          is_snapshot: ${{ steps.validate_version.outputs.is_snapshot }}
+          tag_exists: ${{ steps.validate_version.outputs.tag_exists }}
           short_sha: ${{ steps.meta.outputs.short_sha }}
           build_outcome: ${{ steps.build_artifacts.outcome }}
           publish_outcome: ${{ steps.publish_artifacts.outcome }}
           tag_outcome: ${{ steps.version_code.outcome }}
 
+  # 9. Auto-deploy after a successful publish build
   trigger-deploy-dev:
     name: Trigger Deploy -> DEV
     needs: ci-build
@@ -299,7 +299,7 @@ jobs:
       github.ref == 'refs/heads/develop' &&
       needs.ci-build.result == 'success' &&
       (inputs.asset_type == 'databricks' || needs.ci-build.outputs.is_snapshot == 'false')
-    uses: ./.github/workflows/dbx-deploy-pipeline.yml
+    uses: pdarbare/edh-platform-github-action-template/.github/workflows/dbx-deploy-pipeline.yml@refactor/unified-dbx-cicd
     with:
       asset_type:       ${{ inputs.asset_type }}
       runner:           org-arc-runner-set
@@ -322,7 +322,7 @@ jobs:
       startsWith(github.ref, 'refs/heads/release/') &&
       needs.ci-build.result == 'success' &&
       needs.ci-build.outputs.is_snapshot == 'false'
-    uses: ./.github/workflows/dbx-deploy-pipeline.yml
+    uses: pdarbare/edh-platform-github-action-template/.github/workflows/dbx-deploy-pipeline.yml@refactor/unified-dbx-cicd
     with:
       asset_type:       ${{ inputs.asset_type }}
       runner:           org-arc-runner-set
@@ -346,7 +346,7 @@ jobs:
       needs.ci-build.result == 'success' &&
       needs.ci-build.outputs.is_snapshot == 'false' &&
       needs.ci-build.outputs.stg_chain_deploy == 'yes'
-    uses: ./.github/workflows/dbx-deploy-pipeline.yml
+    uses: pdarbare/edh-platform-github-action-template/.github/workflows/dbx-deploy-pipeline.yml@refactor/unified-dbx-cicd
     with:
       asset_type:       ${{ inputs.asset_type }}
       runner:           org-arc-runner-set
@@ -369,7 +369,7 @@ jobs:
       github.ref == 'refs/heads/main' &&
       needs.ci-build.result == 'success' &&
       needs.ci-build.outputs.is_snapshot == 'false'
-    uses: ./.github/workflows/dbx-deploy-pipeline.yml
+    uses: pdarbare/edh-platform-github-action-template/.github/workflows/dbx-deploy-pipeline.yml@refactor/unified-dbx-cicd
     with:
       asset_type:       ${{ inputs.asset_type }}
       runner:           org-arc-runner-set

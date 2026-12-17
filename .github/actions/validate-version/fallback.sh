@@ -1,3 +1,5 @@
+# Used when validate-version is called without running the branch/version checks.
+# Writes SNAPSHOT and version fallbacks so later steps still receive app_version, tags, and flags.
 IS_SNAPSHOT="${VALIDATE_IS_SNAPSHOT:-}"
 TAG_EXISTS="${VALIDATE_TAG_EXISTS:-}"
 APP_VERSION_BASE="${VALIDATE_APP_VERSION:-}"
@@ -6,7 +8,7 @@ ARTIFACT_VERSION="${VALIDATE_ARTIFACT_VERSION:-}"
 ARTIFACT_TAG="${VALIDATE_ARTIFACT_TAG:-}"
 
 if [[ -z "$IS_SNAPSHOT" ]]; then
-  if [[ "$APP_VERSION" =~ -SNAPSHOT$ ]]; then
+  if [[ "${APP_VERSION:-}" =~ -SNAPSHOT$ ]]; then
     IS_SNAPSHOT="true"
   else
     IS_SNAPSHOT="false"
@@ -34,6 +36,7 @@ echo "artifact_version=${ARTIFACT_VERSION}" >> "$GITHUB_OUTPUT"
 echo "artifact_tag=${ARTIFACT_TAG}"         >> "$GITHUB_OUTPUT"
 echo "is_snapshot=${IS_SNAPSHOT}"           >> "$GITHUB_OUTPUT"
 echo "tag_exists=${TAG_EXISTS}"             >> "$GITHUB_OUTPUT"
+echo "has_release_branches=false"           >> "$GITHUB_OUTPUT"
 echo "APP_VERSION_BASE=${APP_VERSION_BASE}" >> "$GITHUB_ENV"
 echo "APP_TAG_BASE=${APP_TAG_BASE}"         >> "$GITHUB_ENV"
 echo "ARTIFACT_VERSION=${ARTIFACT_VERSION}" >> "$GITHUB_ENV"

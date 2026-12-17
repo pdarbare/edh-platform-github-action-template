@@ -513,12 +513,10 @@ raised.
 | Which tag a branch gets (`rc`, final, `fix`), failure rules | same file | Check 1, `resolve_suffixed` helper |
 | Release branch format | same file | Check 2 |
 | Hotfix equals main | same file | Check 3 |
-| Creating and pushing the tag | `*-build-pipeline.yml` | step **Version Code** |
-| Bundle / artifact name | `*-build-pipeline.yml` | steps **Generate bundle name**, **Build Artifacts**, **Publish Artifacts** |
-| `fix.0` alias, rc-from-main rejection, latest rc / fix lookup | `*-deploy-pipeline.yml` | step **Resolve deploy artifact version** (`prepare` and `deploy` jobs) |
-| Trigger-branch / tag-exists / ceiling checks | `*-deploy-pipeline.yml` | Checks 1 to 3 in the `prepare` job |
-
-`*` stands for `databricks`, `app`, `dashboard` and `genie`.
+| Creating and pushing the tag | `dbx-build-pipeline.yml` | step **Version Code** |
+| Bundle / artifact name | `dbx-build-pipeline.yml` | steps **Generate bundle name**, **Build Artifacts**, **Publish Artifacts** |
+| `fix.0` alias, rc-from-main rejection, latest rc / fix lookup | `dbx-deploy-pipeline.yml` | step **Resolve deploy artifact version** (`prepare` and `deploy` jobs) |
+| Trigger-branch / tag-exists / ceiling checks | `dbx-deploy-pipeline.yml` | Checks 1 to 3 in the `prepare` job |
 
 ---
 

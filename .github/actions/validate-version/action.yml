@@ -14,35 +14,46 @@ inputs:
     description: GitHub token for git operations
     required: false
     default: ${{ github.token }}
+  run_checks:
+    description: When false, skip the branch/version checks and only write SNAPSHOT fallbacks
+    required: false
+    default: 'true'
 
 outputs:
   app_version:
     description: Cleaned APP_VERSION (without -SNAPSHOT)
-    value: ${{ steps.validate.outputs.app_version }}
+    value: ${{ steps.validate.outputs.app_version || steps.fallback.outputs.app_version }}
   app_tag:
     description: Git tag derived from APP_VERSION e.g. v1.1.0
-    value: ${{ steps.validate.outputs.app_tag }}
+    value: ${{ steps.validate.outputs.app_tag || steps.fallback.outputs.app_tag }}
   artifact_version:
     description: Version used for artifact publishing and tagging (X.Y.Z-rc.N, X.Y.Z or X.Y.Z-fix.N)
-    value: ${{ steps.validate.outputs.artifact_version }}
+    value: ${{ steps.validate.outputs.artifact_version || steps.fallback.outputs.artifact_version }}
   artifact_tag:
     description: Git tag created by Version Code, e.g. v1.0.0-rc.1, v1.0.0 or v1.0.0-fix.1
-    value: ${{ steps.validate.outputs.artifact_tag }}
+    value: ${{ steps.validate.outputs.artifact_tag || steps.fallback.outputs.artifact_tag }}
   tag_exists:
     description: Whether the artifact tag already points to this commit, so publish and tag are skipped (true/false)
-    value: ${{ steps.validate.outputs.tag_exists }}
+    value: ${{ steps.validate.outputs.tag_exists || steps.fallback.outputs.tag_exists }}
   is_snapshot:
     description: Whether the version is a SNAPSHOT (true/false)
-    value: ${{ steps.validate.outputs.is_snapshot }}
+    value: ${{ steps.validate.outputs.is_snapshot || steps.fallback.outputs.is_snapshot }}
   has_release_branches:
     description: Whether any active release branches exist (true/false)
-    value: ${{ steps.validate.outputs.has_release_branches }}
+    value: ${{ steps.validate.outputs.has_release_branches || steps.fallback.outputs.has_release_branches }}
 
 runs:
   using: composite
   steps:
+    - name: Resolve SNAPSHOT version fallbacks
+      id: fallback
+      if: inputs.run_checks != 'true'
+      shell: bash
+      run: bash "${GITHUB_ACTION_PATH}/fallback.sh"
+
     - name: Validate Branch and Version
       id: validate
+      if: inputs.run_checks == 'true'
       shell: bash
       run: |
         set -euo pipefail
@@ -300,6 +311,10 @@ runs:
         echo "app_tag=${APP_TAG}"                   >> "$GITHUB_OUTPUT"
         echo "artifact_version=${ARTIFACT_VERSION}" >> "$GITHUB_OUTPUT"
         echo "artifact_tag=${ARTIFACT_TAG}"         >> "$GITHUB_OUTPUT"
+        echo "APP_VERSION_BASE=${APP_VERSION_CLEAN}" >> "$GITHUB_ENV"
+        echo "APP_TAG_BASE=${APP_TAG}"               >> "$GITHUB_ENV"
+        echo "ARTIFACT_VERSION=${ARTIFACT_VERSION}"  >> "$GITHUB_ENV"
+        echo "ARTIFACT_TAG=${ARTIFACT_TAG}"          >> "$GITHUB_ENV"
 
         echo ""
         echo "=================================================================="

@@ -22,8 +22,8 @@ VER=$(jq -r '[.[] | select(.packageName == "edh_dbx_framework") | .version][0] /
 echo "BUNDLE_VAR_framework_version=$VER" >> "$GITHUB_ENV"
 ```
 
-The step is in `databricks-build-pipeline.yml` (job `ci-build`: validate, local deploy, local destroy) and in
-`databricks-deploy-pipeline.yml` (jobs `prepare` and `deploy`: validate, plan, deploy).
+The step is in `dbx-build-pipeline.yml` (job `ci-build`: validate, local deploy, local destroy) and in
+`dbx-deploy-pipeline.yml` (jobs `prepare` and `deploy`: validate, plan, deploy).
 
 ## What an application repo does
 
