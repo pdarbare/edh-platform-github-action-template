@@ -52,14 +52,16 @@ echo "sonar_project_key=${SONAR_PROJECT_KEY}" >> "$GITHUB_OUTPUT"
 # -- Also write to GITHUB_ENV so all subsequent steps can use it ---
 echo "SONAR_PROJECT_KEY=${SONAR_PROJECT_KEY}" >> "$GITHUB_ENV"
 
-# The runner image has Java 21. The scanner engine needs Java 17 or newer, so it can use it
-# instead of downloading a Java runtime from the server on every run.
+# SonarQube Cloud requires Java 21. Skip the scanner JRE download only when the
+# runner already provides Java 21 or newer; otherwise let the scanner provision it.
 SKIP_JRE_LINE=""
 if command -v java >/dev/null 2>&1; then
   JAVA_MAJOR=$(java -version 2>&1 | sed -n '1s/.*version "\([0-9][0-9]*\).*/\1/p')
-  if [ "${JAVA_MAJOR:-0}" -ge 17 ]; then
+  if [ "${JAVA_MAJOR:-0}" -ge 21 ]; then
     SKIP_JRE_LINE="sonar.scanner.skipJreProvisioning=true"
     echo "Using the runner's Java ${JAVA_MAJOR} for the scanner (no Java download)"
+  else
+    echo "Runner Java ${JAVA_MAJOR:-unknown} is below 21; the scanner will provision a supported JRE"
   fi
 fi
 EXTERNAL_ISSUES_LINE=""
