@@ -13,7 +13,7 @@ echo "STG_CHAIN_DEPLOY : $STG_CHAIN_DEPLOY"
 FRAMEWORK_BUILD=$(jq -r '.Shared.framework_build // "no"' cicd/pipelines/jobConfigs.json 2>/dev/null || echo "no")
 echo "framework_build=${FRAMEWORK_BUILD}" >> "$GITHUB_OUTPUT"
 echo "FRAMEWORK_BUILD : $FRAMEWORK_BUILD"
-echo "ARTIFACT_STORE_BUCKET=edh-platform-dev-us-west-2-databricks-artifact-store" >> "$GITHUB_ENV"
+echo "ARTIFACT_STORE_BUCKET=${ARTIFACT_STORE_BUCKET:-edh-platform-dev-us-west-2-databricks-artifact-store}" >> "$GITHUB_ENV"
 echo "AWS_DEFAULT_REGION=us-west-2" >> "$GITHUB_ENV"
 if ! command -v terraform >/dev/null 2>&1; then
   echo "::error::Terraform is not installed on the runner image. Please add Terraform to the runner image."

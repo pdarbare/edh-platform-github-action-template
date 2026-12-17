@@ -53,7 +53,7 @@ on:
 
 env:
   AWS_DEFAULT_REGION: us-west-2
-  ARTIFACT_STORE_BUCKET: edh-platform-dev-us-west-2-databricks-artifact-store
+  ARTIFACT_STORE_BUCKET: ${{ vars.ARTIFACT_STORE_BUCKET != '' && vars.ARTIFACT_STORE_BUCKET || 'edh-platform-dev-us-west-2-databricks-artifact-store' }}
   DESTROY_ONLY: ${{ format('{0}', inputs.destroy_dab) == 'true' }}
 
 permissions:

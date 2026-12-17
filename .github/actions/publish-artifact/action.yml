@@ -24,7 +24,7 @@ runs:
       if: inputs.mode == 'publish'
       shell: bash
       env:
-        ARTIFACT_STORE_BUCKET: edh-platform-dev-us-west-2-databricks-artifact-store
+        ARTIFACT_STORE_BUCKET: ${{ env.ARTIFACT_STORE_BUCKET }}
         AWS_REGION: us-west-2
         ARTIFACT_TAG: ${{ inputs.artifact_tag }}
       run: bash "${GITHUB_ACTION_PATH}/publish.sh"

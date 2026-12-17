@@ -56,7 +56,7 @@ on:
 
 env:
   AWS_REGION:            us-west-2
-  ARTIFACT_STORE_BUCKET: edh-platform-dev-us-west-2-databricks-artifact-store
+  ARTIFACT_STORE_BUCKET: ${{ vars.ARTIFACT_STORE_BUCKET != '' && vars.ARTIFACT_STORE_BUCKET || 'edh-platform-dev-us-west-2-databricks-artifact-store' }}
 
 permissions:
   id-token: write
