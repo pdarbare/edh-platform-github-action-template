@@ -1,0 +1,1042 @@
+name: Dashboard Build Pipeline
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'Runner set to use'
+        required: false
+        default: 'org-arc-runner-set'
+        type: string
+      destroy_dab:
+        description: 'Destroy the local DAB of this branch. Runs ONLY: Configure AWS, bundle validate and DAB local destroy -- every other step is skipped'
+        required: false
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
+      target_env:
+        description: 'Target environment'
+        required: false
+        default: 'dev'
+        type: choice
+        options: [dev, tst, stg, prd, sbx]
+      sonar_only:
+        description: 'Run SonarQube scan only -- skip all other steps'
+        required: false
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
+
+  workflow_call:
+    inputs:
+      runner:
+        required: false
+        type: string
+        default: org-arc-runner-set
+      destroy_dab:
+        description: 'Destroy the local DAB of this branch. Runs ONLY: Configure AWS, bundle validate and DAB local destroy -- every other step is skipped'
+        required: false
+        type: boolean
+        default: false
+      target_env:
+        required: false
+        type: string
+        default: dev
+      caller_event_name:
+        required: false
+        type: string
+        default: ''
+      sonar_only:
+        required: false
+        type: boolean
+        default: false
+    outputs:
+      app_version:
+        description: Application version from application.properties
+        value: ${{ jobs.ci-build.outputs.app_version }}
+      short_sha:
+        description: Short Git commit SHA
+        value: ${{ jobs.ci-build.outputs.short_sha }}
+
+env:
+  AWS_DEFAULT_REGION: us-west-2
+  ARTIFACT_STORE_BUCKET: edh-platform-dev-us-west-2-databricks-artifact-store
+  # 'true' on a "destroy local DAB" run (destroy_dab=true). Only these steps run then:
+  # Configure AWS, bundle validate and DAB local destroy (plus the checkout / metadata /
+  # Databricks auth they depend on). Everything else, including the deploy jobs, is skipped.
+  DESTROY_ONLY: ${{ format('{0}', inputs.destroy_dab) == 'true' }}
+
+jobs:
+  ci-build:
+    name: CI Build
+    runs-on: ${{ inputs.target_env }}-${{ inputs.runner }}
+    timeout-minutes: 15
+    environment: ${{ inputs.target_env }}
+    outputs:
+      app_version:      ${{ steps.meta.outputs.app_version }}
+      short_sha:        ${{ steps.meta.outputs.short_sha }}
+      is_snapshot:      ${{ steps.version_check.outputs.is_snapshot }}
+      stg_chain_deploy: ${{ steps.meta.outputs.stg_chain_deploy }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set branch & version metadata
+        id: meta
+        shell: bash
+        run: |
+          APP_VERSION=$(grep '^APP_VERSION=' application.properties | cut -d'=' -f2 | tr -d '[:space:]')
+          echo "APP_VERSION read from application.properties: $APP_VERSION"
+          BRANCH_NAME="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
+          echo "BRANCH_NAME=$BRANCH_NAME" >> "$GITHUB_ENV"
+          echo "APP_VERSION=$APP_VERSION"  >> "$GITHUB_ENV"
+          SHORT_SHA=$(echo "$GITHUB_SHA" | cut -c1-7)
+          echo "branch_name=$BRANCH_NAME" >> "$GITHUB_OUTPUT"
+          echo "app_version=$APP_VERSION"  >> "$GITHUB_OUTPUT"
+          echo "short_sha=$SHORT_SHA"      >> "$GITHUB_OUTPUT"
+          STG_CHAIN_DEPLOY=$(jq -r '.Shared.stg_chain_deploy // "yes"' cicd/pipelines/jobConfigs.json 2>/dev/null || echo "yes")
+          echo "stg_chain_deploy=${STG_CHAIN_DEPLOY}" >> "$GITHUB_OUTPUT"
+          echo "STG_CHAIN_DEPLOY : $STG_CHAIN_DEPLOY"
+          echo "ARTIFACT_STORE_BUCKET=edh-platform-dev-us-west-2-databricks-artifact-store" >> "$GITHUB_ENV"
+          echo "AWS_DEFAULT_REGION=us-west-2" >> "$GITHUB_ENV"
+          if ! command -v terraform >/dev/null 2>&1; then
+            echo "::error::Terraform is not installed on the runner image. Please add Terraform to the runner image."
+            exit 1
+          fi
+          TERRAFORM_BIN="$(command -v terraform)"
+          terraform version
+          echo "DATABRICKS_TF_EXEC_PATH=$TERRAFORM_BIN" >> "$GITHUB_ENV"
+
+      - name: PR merge policy check
+        if: env.DESTROY_ONLY != 'true' && github.event_name == 'pull_request' && inputs.sonar_only != true
+        shell: bash
+        run: |
+          set -euo pipefail
+          HEAD="${{ github.head_ref }}"
+          BASE="${{ github.base_ref }}"
+          echo "PR from '$HEAD' -> '$BASE'"
+          if [[ "$BASE" == "main" ]]; then
+            if [[ "$HEAD" =~ ^release/ || "$HEAD" =~ ^hotfix/ ]]; then
+              echo "OK: Policy satisfied -- $HEAD -> main is allowed."
+            else
+              echo "::error::[FAILED] Blocked: Only release/* or hotfix/* branches may merge into main."
+              echo "::error::   Got: '$HEAD' -> 'main'"
+              exit 1
+            fi
+          fi
+          if [[ "$BASE" == "develop" ]]; then
+            if [[ "$HEAD" =~ ^feature/ || "$HEAD" =~ ^release/ || "$HEAD" =~ ^hotfix/ || "$HEAD" == "main" ]]; then
+              echo "OK: Policy satisfied -- $HEAD -> develop is allowed."
+            else
+              echo "::error::[FAILED] Blocked: PRs to 'develop' must come from main, feature/*, release/*, or hotfix/*."
+              echo "::error::   Got: '$HEAD' -> 'develop'"
+              exit 1
+            fi
+          fi
+          if [[ "$BASE" =~ ^release/ ]]; then
+            if [[ "$HEAD" =~ ^bugfix/ ]]; then
+              echo "OK: Allowed -- $HEAD -> $BASE."
+            else
+              echo "::error::[FAILED] Blocked: PRs to 'release/*' must come from bugfix/*."
+              echo "::error::   Got: '$HEAD' -> '$BASE'"
+              exit 1
+            fi
+          fi
+
+      - name: Validate Branch and Version
+        id: validate_version
+        if: |
+          env.DESTROY_ONLY != 'true' &&
+          inputs.sonar_only != true &&
+          (inputs.caller_event_name == 'push' || inputs.caller_event_name == 'workflow_dispatch') && (
+          startsWith(github.ref, 'refs/heads/feature/') ||
+          startsWith(github.ref, 'refs/heads/bugfix/')  ||
+          startsWith(github.ref, 'refs/heads/release/') ||
+          startsWith(github.ref, 'refs/heads/hotfix/')  ||
+          github.ref == 'refs/heads/develop' ||
+          github.ref == 'refs/heads/main'
+          )
+        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/validate-version@v1.0.25
+
+      - name: Resolve version check outputs
+        id: version_check
+        if: |
+          env.DESTROY_ONLY != 'true' &&
+          inputs.sonar_only != true &&
+          (inputs.caller_event_name == 'push' || inputs.caller_event_name == 'workflow_dispatch')
+        shell: bash
+        run: |
+          IS_SNAPSHOT="${{ steps.validate_version.outputs.is_snapshot }}"
+          TAG_EXISTS="${{ steps.validate_version.outputs.tag_exists }}"
+          APP_VERSION_BASE="${{ steps.validate_version.outputs.app_version }}"
+          APP_TAG_BASE="${{ steps.validate_version.outputs.app_tag }}"
+          ARTIFACT_VERSION="${{ steps.validate_version.outputs.artifact_version }}"
+          ARTIFACT_TAG="${{ steps.validate_version.outputs.artifact_tag }}"
+
+          # -- Fallback for branches not covered by validate-version ----------
+          if [[ -z "$IS_SNAPSHOT" ]]; then
+            if [[ "$APP_VERSION" =~ -SNAPSHOT$ ]]; then
+              IS_SNAPSHOT="true"
+            else
+              IS_SNAPSHOT="false"
+            fi
+          fi
+          if [[ -z "$TAG_EXISTS" ]]; then
+            TAG_EXISTS="false"
+          fi
+          if [[ -z "$APP_VERSION_BASE" ]]; then
+            APP_VERSION_BASE="${APP_VERSION%-SNAPSHOT}"
+          fi
+          if [[ -z "$APP_TAG_BASE" ]]; then
+            APP_TAG_BASE="v${APP_VERSION_BASE}"
+          fi
+          if [[ -z "$ARTIFACT_VERSION" ]]; then
+            ARTIFACT_VERSION="$APP_VERSION_BASE"
+          fi
+          if [[ -z "$ARTIFACT_TAG" ]]; then
+            ARTIFACT_TAG="v${ARTIFACT_VERSION}"
+          fi
+
+          echo "app_version=${APP_VERSION_BASE}"      >> "$GITHUB_OUTPUT"
+          echo "app_tag=${APP_TAG_BASE}"              >> "$GITHUB_OUTPUT"
+          echo "artifact_version=${ARTIFACT_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "artifact_tag=${ARTIFACT_TAG}"         >> "$GITHUB_OUTPUT"
+          echo "is_snapshot=${IS_SNAPSHOT}"           >> "$GITHUB_OUTPUT"
+          echo "tag_exists=${TAG_EXISTS}"             >> "$GITHUB_OUTPUT"
+          echo "APP_VERSION_BASE=${APP_VERSION_BASE}" >> "$GITHUB_ENV"
+          echo "APP_TAG_BASE=${APP_TAG_BASE}"         >> "$GITHUB_ENV"
+          echo "ARTIFACT_VERSION=${ARTIFACT_VERSION}" >> "$GITHUB_ENV"
+          echo "ARTIFACT_TAG=${ARTIFACT_TAG}"         >> "$GITHUB_ENV"
+          echo "Version is SNAPSHOT : $IS_SNAPSHOT"
+          echo "Tag already exists  : $TAG_EXISTS"
+          echo "App version         : $APP_VERSION_BASE"
+          echo "App tag             : $APP_TAG_BASE"
+          echo "Artifact version    : $ARTIFACT_VERSION"
+          echo "Artifact tag        : $ARTIFACT_TAG"
+
+
+      - name: Validate Databricks Configurations
+        if: |
+          env.DESTROY_ONLY != 'true' &&
+          inputs.sonar_only != true &&
+          (inputs.caller_event_name == 'push' || inputs.caller_event_name == 'workflow_dispatch') && (
+          startsWith(github.ref, 'refs/heads/feature/') ||
+          startsWith(github.ref, 'refs/heads/bugfix/')  ||
+          startsWith(github.ref, 'refs/heads/hotfix/')
+          )
+        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/validate-databricks-configurations@v1.0.25
+
+      - name: SonarQube Scan -- prepare
+        id: sonar-prep
+        if: |
+          env.DESTROY_ONLY != 'true' &&
+          (
+            inputs.sonar_only == true ||
+            (
+              (inputs.caller_event_name == 'push' || inputs.caller_event_name == 'workflow_dispatch') && (
+              startsWith(github.ref, 'refs/heads/feature/') ||
+              startsWith(github.ref, 'refs/heads/bugfix/')  ||
+              startsWith(github.ref, 'refs/heads/hotfix/')
+              )
+            )
+          )
+        env:
+          SONAR_HOST_URL: "https://sonar.qualcomm.com"
+          SONAR_TOKEN:    ${{ secrets.EDH_SONAR_TOKEN }}
+          PUSH_BEFORE:    ${{ github.event.before }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! SONAR_SERVER_VERSION=$(curl -fsSL --connect-timeout 5 --max-time 8 \
+              "${SONAR_HOST_URL}/api/server/version" \
+              -H "Authorization: Bearer ${SONAR_TOKEN}" 2>/dev/null); then
+            echo "WARNING: Cannot reach SonarQube at ${SONAR_HOST_URL} -- skipping scan."
+            echo "reachable=false"      >> "$GITHUB_OUTPUT"
+            echo "sonar_project_key="   >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "SonarQube reachable -- proceeding"
+          echo "reachable=true" >> "$GITHUB_OUTPUT"
+          # Skip the scan when this push changed nothing the scan analyses (sonar.inclusions: py, ipynb, yaml, yml, sql;
+          # sonar.exclusions: tests, generated, vendor, lock files). Documentation, generated changelogs and similar pushes
+          # cannot change the result. Anything uncertain (first push of a branch, manual run, unknown base commit) scans.
+          if [ "${GITHUB_EVENT_NAME}" = "push" ] && [ -n "${PUSH_BEFORE:-}" ] \
+              && [ "${PUSH_BEFORE}" != "0000000000000000000000000000000000000000" ] \
+              && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+            CHANGED_FILES=$(git diff --name-only "${PUSH_BEFORE}" "${GITHUB_SHA}" || true)
+            if [ -n "${CHANGED_FILES}" ] \
+                && ! echo "${CHANGED_FILES}" \
+                  | grep -Ev '(^|/)(tests|generated|vendor|__pycache__|\.pytest_cache)/|\.lock\.yml$' \
+                  | grep -Eq '\.(py|ipynb|ya?ml|sql)$'; then
+              echo "No analysed file changed in this push (only documentation or other files) -- skipping the scan."
+              echo "reachable=false"      >> "$GITHUB_OUTPUT"
+              echo "sonar_project_key="   >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          # the server version keys the scanner cache: a server upgrade changes the plugins, so the cache is rebuilt then
+          echo "server_version=${SONAR_SERVER_VERSION}" >> "$GITHUB_OUTPUT"
+
+          GIT_REMOTE_URL=$(git config --get remote.origin.url)
+          SONAR_PROJECT_NAME=$(basename "$GIT_REMOTE_URL" .git)
+          ORG_NAME=$(basename "$(dirname "$GIT_REMOTE_URL")")
+          SONAR_PROJECT_KEY="${ORG_NAME}_${SONAR_PROJECT_NAME}"
+
+          echo "sonarProjectKey : $SONAR_PROJECT_KEY"
+          echo "sonarProjectName: $SONAR_PROJECT_NAME"
+          echo "APP_VERSION     : $APP_VERSION"
+
+          # -- Write output -- this is what quality gate step reads ----------
+          echo "sonar_project_key=${SONAR_PROJECT_KEY}" >> "$GITHUB_OUTPUT"
+
+          # -- Also write to GITHUB_ENV so all subsequent steps can use it ---
+          echo "SONAR_PROJECT_KEY=${SONAR_PROJECT_KEY}" >> "$GITHUB_ENV"
+
+          # The runner image has Java 21. The scanner engine needs Java 17 or newer, so it can use it
+          # instead of downloading a Java runtime from the server on every run.
+          SKIP_JRE_LINE=""
+          if command -v java >/dev/null 2>&1; then
+            JAVA_MAJOR=$(java -version 2>&1 | sed -n '1s/.*version "\([0-9][0-9]*\).*/\1/p')
+            if [ "${JAVA_MAJOR:-0}" -ge 17 ]; then
+              SKIP_JRE_LINE="sonar.scanner.skipJreProvisioning=true"
+              echo "Using the runner's Java ${JAVA_MAJOR} for the scanner (no Java download)"
+            fi
+          fi
+          EXTERNAL_ISSUES_LINE=""
+          if [ -f "sonar-issues.json" ]; then
+            echo "sonar-issues.json found -- including externalIssuesReportPaths"
+            EXTERNAL_ISSUES_LINE="sonar.externalIssuesReportPaths=sonar-issues.json"
+          fi
+          cat > sonar-project.properties <<EOF
+          sonar.projectKey=${SONAR_PROJECT_KEY}
+          sonar.projectName=${SONAR_PROJECT_NAME}
+          sonar.projectVersion=${APP_VERSION}
+          sonar.host.url=${SONAR_HOST_URL}
+          sonar.sources=src,resources
+          sonar.inclusions=**/*.py,**/*.ipynb,**/*.yaml,**/*.yml,**/*.sql
+          sonar.exclusions=**/tests/**,**/__pycache__/**,**/.pytest_cache/**,**/*.lock.yml,**/generated/**,**/vendor/**
+          sonar.java.binaries=.
+          sonar.sourceEncoding=UTF-8
+          sonar.yaml.activate=true
+          ${SKIP_JRE_LINE}
+          ${EXTERNAL_ISSUES_LINE}
+          EOF
+          echo "sonar-project.properties written"
+
+          # -- Debug: confirm outputs written --------------------------------
+          echo ""
+          echo "  -- Outputs written --"
+          echo "  reachable         : true"
+          echo "  sonar_project_key : $SONAR_PROJECT_KEY"
+
+      - name: SonarQube Scan -- restore scanner cache (Java runtime and plugins)
+        id: sonar-cache
+        if: |
+          env.DESTROY_ONLY != 'true' &&
+          (
+            inputs.sonar_only == true ||
+            (
+              (inputs.caller_event_name == 'push' || inputs.caller_event_name == 'workflow_dispatch') && (
+              startsWith(github.ref, 'refs/heads/feature/') ||
+              startsWith(github.ref, 'refs/heads/bugfix/')  ||
+              startsWith(github.ref, 'refs/heads/hotfix/')
+              )
+            )
+          ) &&
+          steps.sonar-prep.outputs.reachable == 'true' 
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.sonar/cache
+          key: sonar-cache-${{ runner.os }}-server-${{ steps.sonar-prep.outputs.server_version }}
+          restore-keys: |
+            sonar-cache-${{ runner.os }}-
+
+      - name: SonarQube Scan -- run
+        if: |
+          env.DESTROY_ONLY != 'true' &&
+          (
+            inputs.sonar_only == true ||
+            (
+              (inputs.caller_event_name == 'push' || inputs.caller_event_name == 'workflow_dispatch') && (
+              startsWith(github.ref, 'refs/heads/feature/') ||
+              startsWith(github.ref, 'refs/heads/bugfix/')  ||
+              startsWith(github.ref, 'refs/heads/hotfix/')
+              )
+            )
+          ) &&
+          steps.sonar-prep.outputs.reachable == 'true' 
+        uses: sonarsource/sonarqube-scan-action@v6
+        env:
+          SONAR_HOST_URL: "https://sonar.qualcomm.com"
+          SONAR_TOKEN:    ${{ secrets.EDH_SONAR_TOKEN }}
+
+      - name: SonarQube Scan -- save scanner cache
+        if: always() && steps.sonar-cache.outputs.cache-hit != 'true' && steps.sonar-cache.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.sonar/cache
+          key: sonar-cache-${{ runner.os }}-server-${{ steps.sonar-prep.outputs.server_version }}
+
+      - name: SonarQube Quality Gate -- check and print results
+        id: sonar-quality-gate
+        if: |
+          env.DESTROY_ONLY != 'true' &&
+          (
+            inputs.sonar_only == true ||
+            (
+              (inputs.caller_event_name == 'push' || inputs.caller_event_name == 'workflow_dispatch') && (
+              startsWith(github.ref, 'refs/heads/feature/') ||
+              startsWith(github.ref, 'refs/heads/bugfix/')  ||
+              startsWith(github.ref, 'refs/heads/hotfix/')
+              )
+            )
+          ) &&
+          steps.sonar-prep.outputs.reachable == 'true'
+        env:
+          SONAR_HOST_URL: "https://sonar.qualcomm.com"
+          SONAR_TOKEN:    ${{ secrets.EDH_SONAR_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # -- Resolve project key -------------------------------------------
+          if [ -n "${SONAR_PROJECT_KEY:-}" ]; then
+            echo "  Using SONAR_PROJECT_KEY from env : $SONAR_PROJECT_KEY"
+          else
+            echo "  SONAR_PROJECT_KEY env not set -- re-deriving from git remote..."
+            GIT_REMOTE_URL=$(git config --get remote.origin.url)
+            SONAR_PROJECT_NAME=$(basename "$GIT_REMOTE_URL" .git)
+            ORG_NAME=$(basename "$(dirname "$GIT_REMOTE_URL")")
+            SONAR_PROJECT_KEY="${ORG_NAME}_${SONAR_PROJECT_NAME}"
+            echo "  Derived SONAR_PROJECT_KEY : $SONAR_PROJECT_KEY"
+          fi
+
+          # -- Resolve branch name -------------------------------------------
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            BRANCH_NAME="${{ github.head_ref }}"
+          else
+            BRANCH_NAME="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
+          fi
+
+          echo "=============================================================="
+          echo "  SonarQube Quality Gate Results"
+          echo "  Project Key  : $SONAR_PROJECT_KEY"
+          echo "  Branch       : $BRANCH_NAME"
+          echo "  Event        : ${{ github.event_name }}"
+          echo "=============================================================="
+
+          # -- Poll for analysis to complete via report-task.txt -------------
+          MAX_RETRIES=30
+          SLEEP_SECONDS=10
+          TASK_ID=""
+          DASHBOARD_URL=""
+
+          if [ -f ".scannerwork/report-task.txt" ]; then
+            echo ""
+            echo "  report-task.txt contents:"
+            echo "  ----------------------------------------------------------"
+            cat .scannerwork/report-task.txt | while IFS= read -r line; do
+              echo "    $line"
+            done
+            echo "  ----------------------------------------------------------"
+            TASK_ID=$(grep 'ceTaskId='     .scannerwork/report-task.txt | cut -d'=' -f2  | tr -d '[:space:]' || true)
+            DASHBOARD_URL=$(grep 'dashboardUrl=' .scannerwork/report-task.txt | cut -d'=' -f2- | tr -d '[:space:]' || true)
+            echo "  Task ID      : ${TASK_ID:-not found}"
+            echo "  Dashboard    : ${DASHBOARD_URL:-not found}"
+          else
+            echo "  [WARNING]  .scannerwork/report-task.txt not found."
+          fi
+
+          # -- Poll CE task until SUCCESS or FAILED --------------------------
+          if [ -n "$TASK_ID" ]; then
+            echo ""
+            echo "  Polling analysis task status..."
+            for i in $(seq 1 $MAX_RETRIES); do
+              TASK_RESPONSE=$(curl -fsSL \
+                -H "Authorization: Bearer ${SONAR_TOKEN}" \
+                "${SONAR_HOST_URL}/api/ce/task?id=${TASK_ID}" 2>/dev/null || echo '{}')
+
+              TASK_STATUS=$(echo "$TASK_RESPONSE" | jq -r '.task.status // "UNKNOWN"' 2>/dev/null || echo "UNKNOWN")
+              echo "  [Poll $i/$MAX_RETRIES] Task status: $TASK_STATUS"
+
+              if [[ "$TASK_STATUS" == "SUCCESS" ]]; then
+                echo "  [OK] Analysis task completed successfully."
+                break
+              elif [[ "$TASK_STATUS" == "FAILED" || "$TASK_STATUS" == "CANCELLED" ]]; then
+                echo "::error::[FAILED] SonarQube analysis task $TASK_STATUS."
+                exit 1
+              fi
+
+              if [[ $i -eq $MAX_RETRIES ]]; then
+                echo "  [WARNING]  Analysis task did not complete within $((MAX_RETRIES * SLEEP_SECONDS))s."
+              fi
+
+              sleep $SLEEP_SECONDS
+            done
+          fi
+
+          # -- Build API URL -------------------------------------------------
+          echo ""
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            PR_NUMBER="${{ github.event.pull_request.number }}"
+            API_URL="${SONAR_HOST_URL}/api/qualitygates/project_status?projectKey=${SONAR_PROJECT_KEY}&pullRequest=${PR_NUMBER}"
+            echo "  API mode : Pull Request (#${PR_NUMBER})"
+          else
+            BRANCH_ENCODED=$(echo "$BRANCH_NAME" | sed 's|/|%2F|g')
+            API_URL="${SONAR_HOST_URL}/api/qualitygates/project_status?projectKey=${SONAR_PROJECT_KEY}&branch=${BRANCH_ENCODED}"
+            echo "  API mode : Branch ($BRANCH_NAME)"
+          fi
+
+          echo "  API URL  : $API_URL"
+
+          # -- Fetch quality gate status -------------------------------------
+          QG_RESPONSE=$(curl -fsSL \
+            -H "Authorization: Bearer ${SONAR_TOKEN}" \
+            "$API_URL" 2>/dev/null || echo '{}')
+
+          # -- Debug: print raw response -------------------------------------
+          echo ""
+          echo "  -- Raw Quality Gate API response --"
+          echo "$QG_RESPONSE" | jq '.' 2>/dev/null || echo "$QG_RESPONSE"
+          echo "  ------------------------------------"
+
+          # -- Parse status --------------------------------------------------
+          QG_STATUS=$(echo "$QG_RESPONSE" | jq -r '
+            if .projectStatus.status != null then
+              .projectStatus.status
+            elif .status != null then
+              .status
+            else
+              "UNKNOWN"
+            end
+          ' 2>/dev/null || echo "UNKNOWN")
+
+          # -- Parse conditions ----------------------------------------------
+          CONDITIONS=$(echo "$QG_RESPONSE" | jq '
+            if .projectStatus.conditions != null then
+              .projectStatus.conditions
+            elif .conditions != null then
+              .conditions
+            else
+              []
+            end
+          ' 2>/dev/null || echo '[]')
+
+          CONDITION_COUNT=$(echo "$CONDITIONS" | jq 'length' 2>/dev/null || echo "0")
+
+          echo ""
+          echo "=============================================================="
+          echo "  Quality Gate Status : $QG_STATUS"
+          echo "  Branch              : $BRANCH_NAME"
+          echo "=============================================================="
+
+          # -- Print each condition result -----------------------------------
+          if [[ "$CONDITION_COUNT" -gt 0 ]]; then
+            echo ""
+            echo "  Conditions ($CONDITION_COUNT):"
+            echo "  ----------------------------------------------------------"
+            printf "  %-6s %-45s %-12s %-12s %-12s\n" "Status" "Metric" "Actual" "Threshold" "Comparator"
+            echo "  ----------------------------------------------------------"
+            echo "$CONDITIONS" | jq -c '.[]' | while IFS= read -r condition; do
+              STATUS=$(echo     "$condition" | jq -r '.status         // "N/A"')
+              METRIC=$(echo     "$condition" | jq -r '.metricKey      // "N/A"')
+              ACTUAL=$(echo     "$condition" | jq -r '.actualValue    // "N/A"')
+              THRESHOLD=$(echo  "$condition" | jq -r '.errorThreshold // "N/A"')
+              COMPARATOR=$(echo "$condition" | jq -r '.comparator     // "N/A"')
+              if [[ "$STATUS" == "OK" ]];      then ICON="[OK]"
+              elif [[ "$STATUS" == "ERROR" ]]; then ICON="[FAILED]"
+              else ICON="[WARNING] "; fi
+              printf "  %s %-4s %-45s %-12s %-12s %-12s\n" \
+                "$ICON" "$STATUS" "$METRIC" "$ACTUAL" "$THRESHOLD" "$COMPARATOR"
+            done
+          else
+            echo "  No conditions found."
+          fi
+
+          echo ""
+          echo "=============================================================="
+          BRANCH_ENCODED=$(echo "$BRANCH_NAME" | sed 's|/|%2F|g')
+          if [ -n "${DASHBOARD_URL:-}" ]; then
+            echo "  Dashboard : $DASHBOARD_URL"
+          else
+            echo "  Dashboard : ${SONAR_HOST_URL}/dashboard?id=${SONAR_PROJECT_KEY}&branch=${BRANCH_ENCODED}"
+          fi
+          echo "=============================================================="
+
+          # -- Set output ----------------------------------------------------
+          echo "quality_gate_status=${QG_STATUS}" >> "$GITHUB_OUTPUT"
+
+          # -- Fail the build on ERROR or UNKNOWN ----------------------------
+          if [[ "$QG_STATUS" == "ERROR" ]]; then
+            echo ""
+            echo "::error::[FAILED] Quality Gate FAILED -- build blocked."
+            echo "::error::   Project   : $SONAR_PROJECT_KEY"
+            echo "::error::   Branch    : $BRANCH_NAME"
+            echo "::error::   Status    : $QG_STATUS"
+            echo "::error::   Dashboard : ${DASHBOARD_URL:-${SONAR_HOST_URL}/dashboard?id=${SONAR_PROJECT_KEY}&branch=${BRANCH_ENCODED}}"
+            echo "::error::   Please fix the issues above before merging."
+            exit 1
+          elif [[ "$QG_STATUS" == "OK" ]]; then
+            echo "  [OK] Quality Gate PASSED -- build can proceed."
+          elif [[ "$QG_STATUS" == "UNKNOWN" || "$QG_STATUS" == "null" || -z "$QG_STATUS" ]]; then
+            echo ""
+            echo "::error::[FAILED] Quality Gate status could not be determined."
+            echo "::error::   Project   : $SONAR_PROJECT_KEY"
+            echo "::error::   Branch    : $BRANCH_NAME"
+            echo "::error::   API URL   : $API_URL"
+            echo "::error::   Raw response printed above -- check SonarQube project/branch exists."
+            exit 1
+          else
+            echo "  [WARNING]  Quality Gate status is '$QG_STATUS' -- proceeding with warning."
+          fi
+
+      - name: Resolve Databricks secret context
+        id: databricks_context
+        if: inputs.sonar_only != true && (inputs.caller_event_name == 'push' || inputs.caller_event_name == 'workflow_dispatch')
+        shell: bash
+        run: |
+          set -euo pipefail
+          DOMAIN_UPPER=$(jq -er '.Shared.domain' cicd/pipelines/jobConfigs.json | tr '[:lower:]' '[:upper:]')
+          ENV_UPPER=$(echo "${{ inputs.target_env }}" | tr '[:lower:]' '[:upper:]')
+          echo "domain_upper=$DOMAIN_UPPER" >> "$GITHUB_OUTPUT"
+          echo "env_upper=$ENV_UPPER"       >> "$GITHUB_OUTPUT"
+
+      - name: Configure Databricks
+        if: inputs.sonar_only != true && (inputs.caller_event_name == 'push' || inputs.caller_event_name == 'workflow_dispatch')
+        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/configure-databricks@v1.0.25
+        with:
+          target_env: ${{ inputs.target_env }}
+          profile: DEFAULT
+        env:
+          DATABRICKS_CLIENT_ID:     ${{ secrets[format('EDH_DBXWF_{0}_{1}_CLIENT_ID',     steps.databricks_context.outputs.domain_upper, steps.databricks_context.outputs.env_upper)] }}
+          DATABRICKS_CLIENT_SECRET: ${{ secrets[format('EDH_DBXWF_{0}_{1}_CLIENT_SECRET', steps.databricks_context.outputs.domain_upper, steps.databricks_context.outputs.env_upper)] }}
+
+      - name: Generate bundle name
+        if: |
+          env.DESTROY_ONLY != 'true' &&
+          inputs.sonar_only != true &&
+          (inputs.caller_event_name == 'push' || inputs.caller_event_name == 'workflow_dispatch') && (
+          github.ref == 'refs/heads/develop'            ||
+          github.ref == 'refs/heads/main'               ||
+          startsWith(github.ref, 'refs/heads/release/')  ||
+          startsWith(github.ref, 'refs/heads/bugfix/')   ||
+          startsWith(github.ref, 'refs/heads/hotfix/')
+          )
+        shell: bash
+        run: |
+          WORKFLOW=$(jq -r '.Shared.workflow' cicd/pipelines/jobConfigs.json)
+          ARTIFACT_VERSION="${ARTIFACT_VERSION:-${APP_VERSION%-SNAPSHOT}}"
+          mkdir -p tmp
+          BUNDLE_NAME="${WORKFLOW}-dab-${ARTIFACT_VERSION}.zip"
+          echo "$BUNDLE_NAME" > tmp/bundleName.txt
+          echo "Bundle name generated: $BUNDLE_NAME"
+          echo "Artifact version: $ARTIFACT_VERSION"
+          echo "BUNDLE_NAME=$BUNDLE_NAME" >> "$GITHUB_ENV"
+          echo "ARTIFACT_VERSION=$ARTIFACT_VERSION" >> "$GITHUB_ENV"
+
+      - name: Configure AWS Credentials via Role Chaining
+        if: inputs.sonar_only != true && (inputs.caller_event_name == 'push' || inputs.caller_event_name == 'workflow_dispatch')
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.EDH_ARTIFACT_AWS_DENG_ROLE_ARN }}
+          role-chaining: false
+          aws-region: us-west-2
+
+      - name: Download requirements and bundle validate
+        if: inputs.sonar_only != true && (inputs.caller_event_name == 'push' || inputs.caller_event_name == 'workflow_dispatch')
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "=== Download Requirements + Bundle Validate ==="
+          if [ ! -f "requirements.json" ]; then
+            echo "requirements.json not found - skipping dependency install."
+            REQ_COUNT=0
+          else
+            REQ_COUNT=$(jq 'length' requirements.json)
+          fi
+          echo "Requirements count: $REQ_COUNT"
+          if [ "$REQ_COUNT" -gt 0 ]; then
+            FAILED=0
+            for i in $(seq 0 $(( REQ_COUNT - 1 ))); do
+              PKG=$(jq  -r ".[$i].packageName" requirements.json)
+              VER=$(jq  -r ".[$i].version"     requirements.json)
+              FILE=$(jq -r ".[$i].fileName"    requirements.json)
+              DEST=$(jq -r ".[$i].destination" requirements.json)
+              S3_URI="s3://${ARTIFACT_STORE_BUCKET}/${PKG}/${VER}/${FILE}"
+              echo "[$i] $S3_URI -> $DEST"
+              mkdir -p "$DEST"
+              if ! aws s3 cp "$S3_URI" "$DEST" --region "$AWS_DEFAULT_REGION"; then
+                echo "ERROR: Failed to download $S3_URI"
+                FAILED=1
+                continue
+              fi
+              echo "  [OK] $FILE -> $DEST"
+            done
+            if [ "$FAILED" -eq 1 ]; then
+              echo "One or more requirements could not be downloaded from S3."
+              exit 1
+            fi
+            echo "All requirements downloaded successfully"
+          else
+            echo "requirements.json is empty - skipping dependency install."
+          fi
+          echo "Running bundle validate..."
+          databricks bundle validate --target "${{ inputs.target_env }}"
+          echo "Validation PASSED"
+
+      - name: DAB local deploy
+        if: |
+          env.DESTROY_ONLY != 'true' &&
+          inputs.sonar_only != true &&
+          (inputs.caller_event_name == 'push' || inputs.caller_event_name == 'workflow_dispatch') && (
+          startsWith(github.ref, 'refs/heads/feature/') ||
+          startsWith(github.ref, 'refs/heads/bugfix/')  ||
+          startsWith(github.ref, 'refs/heads/hotfix/')
+          )
+        shell: bash
+        run: |
+          set -euo pipefail
+          FOLDER_BRANCH_NAME=$(echo "$BRANCH_NAME" | tr '/' '_')
+          VERSION_TAG="${APP_VERSION}"
+          echo "BRANCH_NAME       : $BRANCH_NAME"
+          echo "FOLDER_BRANCH_NAME: $FOLDER_BRANCH_NAME"
+          echo "VERSION_TAG       : $VERSION_TAG"
+          sed -i \
+            -e "s|VERSION_TAG|${VERSION_TAG}|g" \
+            -e "s|%%%BRANCH_NAME%%%|${BRANCH_NAME}|g" \
+            -e "s|%%%FOLDER_BRANCH_NAME%%%|${FOLDER_BRANCH_NAME}|g" \
+            -e "s|%%%MODI_BRANCH_NAME%%%|${FOLDER_BRANCH_NAME}|g" \
+            databricks.yml
+          echo "databricks.yml patched"
+          rm -rf .scanner .scannerwork .sonar tmp_exec
+          rm -f  sonar-issues.json
+          databricks bundle summary --target local
+          sleep 5
+          databricks bundle plan    --target local
+          databricks bundle deploy  --target local --auto-approve
+          echo "Local DAB deploy succeeded"
+
+      - name: DAB local destroy
+        if: inputs.sonar_only != true && (inputs.caller_event_name == 'push' || inputs.caller_event_name == 'workflow_dispatch')
+        shell: bash
+        run: |
+          BRANCH_NAME="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
+          DESTROY_DAB="${{ inputs.destroy_dab }}"
+          DESTROY_BRANCH=""
+          if [[ "$DESTROY_DAB" == "true" ]]; then
+            DESTROY_BRANCH="$BRANCH_NAME"
+          elif [[ "$BRANCH_NAME" == develop || "$BRANCH_NAME" == main || "$BRANCH_NAME" == release/* ]]; then
+            MERGE_LINE=$(git log -1 --pretty=%B | grep 'Merge pull request' | head -1 || true)
+            if [ -z "$MERGE_LINE" ]; then
+              echo "No merge commit found -- skipping local DAB destroy."
+              exit 0
+            fi
+            RAW_BRANCH=$(echo "$MERGE_LINE" | awk '{print $NF}' | tr -d '\n\r')
+            DESTROY_BRANCH=$(echo "$RAW_BRANCH" | cut -d'/' -f2-)
+          else
+            echo "Skipping DAB Destroy"
+            exit 0
+          fi
+          echo "Destroying local DAB for branch: $DESTROY_BRANCH"
+          FOLDER_BRANCH=$(echo "$DESTROY_BRANCH" | sed 's/\//_/g')
+          VERSION_TAG="${APP_VERSION}"
+          sed -i \
+            -e "s|VERSION_TAG|${VERSION_TAG}|g" \
+            -e "s|%%%BRANCH_NAME%%%|${DESTROY_BRANCH}|g" \
+            -e "s|%%%FOLDER_BRANCH_NAME%%%|${FOLDER_BRANCH}|g" \
+            -e "s|%%%MODI_BRANCH_NAME%%%|${DESTROY_BRANCH}|g" \
+            databricks.yml
+          databricks bundle summary --target local
+          sleep 5
+          databricks bundle destroy --target local --auto-approve
+          echo "Local DAB destroy succeeded"
+
+      - name: Build Artifacts
+        id: build_artifacts
+        if: |
+          env.DESTROY_ONLY != 'true' &&
+          inputs.sonar_only != true &&
+          (inputs.caller_event_name == 'push' || inputs.caller_event_name == 'workflow_dispatch') && (
+          github.ref == 'refs/heads/main'               ||
+          startsWith(github.ref, 'refs/heads/release/')  ||
+          github.ref == 'refs/heads/develop'
+          ) &&
+          steps.version_check.outputs.is_snapshot == 'false' &&
+          steps.version_check.outputs.tag_exists  == 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "=== Build Artifacts ==="
+          echo "Bundle name: $BUNDLE_NAME"
+          mkdir -p tmp
+          zip -qr "tmp/$BUNDLE_NAME" . \
+            -x ".git/*" ".databricks/*" "tmp_exec/*" \
+            -x "cicd/*" \
+            -x "application.properties" \
+            -x "setup.py" \
+            -x "tests/*" \
+            -x ".sqlfluff" ".sqlfluffignore" \
+            -x ".scanner/*" ".scannerwork/*" ".sonar/*" \
+            -x "sonar-issues.json" \
+            -x "tmp/*" \
+            -x "**/__pycache__/*" "**/*.pyc"
+          echo "Bundle created: tmp/$BUNDLE_NAME ($(du -sh tmp/$BUNDLE_NAME | cut -f1))"
+
+      - name: Publish Artifacts
+        id: publish_artifacts
+        if: |
+          env.DESTROY_ONLY != 'true' &&
+          inputs.sonar_only != true &&
+          (inputs.caller_event_name == 'push' || inputs.caller_event_name == 'workflow_dispatch') && (
+          github.ref == 'refs/heads/develop'            ||
+          github.ref == 'refs/heads/main'               ||
+          startsWith(github.ref, 'refs/heads/release/')
+          ) &&
+          steps.version_check.outputs.is_snapshot == 'false' &&
+          steps.version_check.outputs.tag_exists  == 'false'
+        env:
+          ARTIFACT_STORE_BUCKET: edh-platform-dev-us-west-2-databricks-artifact-store
+          AWS_REGION:            us-west-2
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "=== Publish Artifacts ==="
+          BUNDLE_NAME=$(cat tmp/bundleName.txt | tr -d '[:space:]')
+          BUNDLE_PATH="tmp/$BUNDLE_NAME"
+          WORKFLOW=$(jq -r '.Shared.workflow' cicd/pipelines/jobConfigs.json)
+          DOMAIN=$(jq -r '.Shared.domain'    cicd/pipelines/jobConfigs.json)
+          ARTIFACT_TAG="${{ steps.version_check.outputs.artifact_tag }}"
+          echo "Bundle   : $BUNDLE_NAME"
+          echo "Workflow : $WORKFLOW"
+          echo "Domain   : $DOMAIN"
+          echo "Branch   : $BRANCH_NAME"
+          echo "Tag      : $ARTIFACT_TAG"
+          S3_BASE="s3://${ARTIFACT_STORE_BUCKET}/${DOMAIN}/${WORKFLOW}"
+          aws s3 cp "$BUNDLE_PATH" "${S3_BASE}/${BUNDLE_NAME}" --region "$AWS_REGION"
+          echo "Published artifact: $BUNDLE_NAME"
+          rm -rf "$BUNDLE_PATH"
+
+      - name: Version Code
+        id: version_code
+        if: |
+          env.DESTROY_ONLY != 'true' &&
+          inputs.sonar_only != true &&
+          (inputs.caller_event_name == 'push' || inputs.caller_event_name == 'workflow_dispatch') && (
+          github.ref == 'refs/heads/main'               ||
+          startsWith(github.ref, 'refs/heads/release/')  ||
+          github.ref == 'refs/heads/develop'
+          ) &&
+          steps.version_check.outputs.is_snapshot == 'false' &&
+          steps.version_check.outputs.tag_exists  == 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "=== Version Code ==="
+          # Base tag (e.g. v1.0.0) is what every other step/deploy uses as app_source.
+          # Artifact tag is what gets published and tagged here:
+          #   develop / release/* -> v1.0.0-rc.N
+          #   main (from release) -> v1.0.0
+          #   main (from hotfix)  -> v1.0.0-fix.N
+          BASE_TAG="${{ steps.version_check.outputs.app_tag }}"
+          ARTIFACT_TAG="${{ steps.version_check.outputs.artifact_tag }}"
+          echo "Base tag     : $BASE_TAG"
+          echo "Artifact tag : $ARTIFACT_TAG"
+
+          if git ls-remote --exit-code --tags origin "refs/tags/${ARTIFACT_TAG}" >/dev/null 2>&1; then
+            echo "::warning::Tag '${ARTIFACT_TAG}' already exists on remote -- skipping tag creation."
+            exit 0
+          fi
+
+          COMMIT_EMAIL=$(git log -1 --pretty=format:'%ae')
+          COMMIT_NAME=$(git log  -1 --pretty=format:'%an')
+          git config user.email "$COMMIT_EMAIL"
+          git config user.name  "$COMMIT_NAME"
+          git tag -a "$ARTIFACT_TAG" -m "Release ${ARTIFACT_TAG}"
+          git push origin "$ARTIFACT_TAG"
+          echo "Tag published: $ARTIFACT_TAG"
+
+      - name: Build Summary
+        if: always() && env.DESTROY_ONLY != 'true'
+        shell: bash
+        env:
+          JOB_STATUS:        ${{ job.status }}
+          TARGET_ENV:        ${{ inputs.target_env }}
+          EVENT_NAME:        ${{ inputs.caller_event_name || github.event_name }}
+          SONAR_ONLY:        ${{ inputs.sonar_only }}
+          APP_VERSION_OUT:   ${{ steps.version_check.outputs.app_version }}
+          APP_TAG_OUT:       ${{ steps.version_check.outputs.app_tag }}
+          ARTIFACT_VER_OUT:  ${{ steps.version_check.outputs.artifact_version }}
+          ARTIFACT_TAG_OUT:  ${{ steps.version_check.outputs.artifact_tag }}
+          IS_SNAPSHOT_OUT:   ${{ steps.version_check.outputs.is_snapshot }}
+          TAG_EXISTS_OUT:    ${{ steps.version_check.outputs.tag_exists }}
+          SHORT_SHA_OUT:     ${{ steps.meta.outputs.short_sha }}
+          BUILD_OUTCOME:     ${{ steps.build_artifacts.outcome }}
+          PUBLISH_OUTCOME:   ${{ steps.publish_artifacts.outcome }}
+          TAG_OUTCOME:       ${{ steps.version_code.outcome }}
+          RUN_URL:           ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          APP_VERSION_SHOWN="${APP_VERSION_OUT:-${APP_VERSION:-n/a}}"
+          APP_TAG_SHOWN="${APP_TAG_OUT:-n/a}"
+          ARTIFACT_VER_SHOWN="${ARTIFACT_VER_OUT:-$APP_VERSION_SHOWN}"
+          ARTIFACT_TAG_SHOWN="${ARTIFACT_TAG_OUT:-$APP_TAG_SHOWN}"
+          BRANCH_SHOWN="${BRANCH_NAME:-${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}}"
+          BUNDLE_SHOWN="${BUNDLE_NAME:-n/a}"
+
+          # Map step outcome -> readable result (empty/skipped => skipped)
+          result() {
+            case "${1:-}" in
+              success) echo "done"    ;;
+              failure) echo "FAILED"  ;;
+              ""|skipped) echo "skipped" ;;
+              *)       echo "$1"      ;;
+            esac
+          }
+          BUILD_RESULT=$(result "$BUILD_OUTCOME")
+          PUBLISH_RESULT=$(result "$PUBLISH_OUTCOME")
+          TAG_RESULT=$(result "$TAG_OUTCOME")
+
+          # Explain why a publish was skipped
+          NOTE=""
+          if [[ "$SONAR_ONLY" == "true" ]]; then
+            NOTE="sonar_only run -- build/publish/tag not applicable"
+          elif [[ "$IS_SNAPSHOT_OUT" == "true" ]]; then
+            NOTE="SNAPSHOT version -- nothing published or tagged"
+          elif [[ "$TAG_EXISTS_OUT" == "true" ]]; then
+            NOTE="tag ${ARTIFACT_TAG_SHOWN} already points to this commit -- nothing published or tagged"
+          elif [[ "$ARTIFACT_TAG_SHOWN" != "$APP_TAG_SHOWN" && "$APP_TAG_SHOWN" != "n/a" ]]; then
+            NOTE="publishing ${ARTIFACT_TAG_SHOWN} for base version ${APP_TAG_SHOWN}"
+          fi
+
+          echo ""
+          echo "=================================================================="
+          echo "  Dashboard Build Pipeline -- Summary"
+          echo "=================================================================="
+          echo "  Status           : $JOB_STATUS"
+          echo "  Target Env       : $TARGET_ENV"
+          echo "  Branch           : $BRANCH_SHOWN"
+          echo "  Event            : $EVENT_NAME"
+          echo "  Commit           : ${SHORT_SHA_OUT:-${GITHUB_SHA::7}}"
+          echo "  ------------------------------------------------------------"
+          echo "  App Version      : $APP_VERSION_SHOWN"
+          echo "  App Tag          : $APP_TAG_SHOWN"
+          echo "  Artifact Version : $ARTIFACT_VER_SHOWN"
+          echo "  Artifact Tag     : $ARTIFACT_TAG_SHOWN"
+          echo "  Is SNAPSHOT      : ${IS_SNAPSHOT_OUT:-n/a}"
+          echo "  Tag Exists       : ${TAG_EXISTS_OUT:-n/a}"
+          echo "  ------------------------------------------------------------"
+          echo "  Build Artifacts  : $BUILD_RESULT"
+          echo "  Publish Artifact : $PUBLISH_RESULT  ($BUNDLE_SHOWN)"
+          echo "  Version Tag      : $TAG_RESULT"
+          [[ -z "$NOTE" ]] || echo "  Note             : $NOTE"
+          echo "  Run URL          : $RUN_URL"
+          echo "=================================================================="
+
+          # Same summary on the GitHub job summary page
+          {
+            echo "## Dashboard Build Pipeline -- Summary"
+            echo ""
+            echo "| Item | Value |"
+            echo "|---|---|"
+            echo "| Status | $JOB_STATUS |"
+            echo "| Target Env | $TARGET_ENV |"
+            echo "| Branch | $BRANCH_SHOWN |"
+            echo "| Event | $EVENT_NAME |"
+            echo "| Commit | ${SHORT_SHA_OUT:-${GITHUB_SHA::7}} |"
+            echo "| App Version | $APP_VERSION_SHOWN |"
+            echo "| App Tag | $APP_TAG_SHOWN |"
+            echo "| Artifact Version | $ARTIFACT_VER_SHOWN |"
+            echo "| Artifact Tag | $ARTIFACT_TAG_SHOWN |"
+            echo "| Is SNAPSHOT | ${IS_SNAPSHOT_OUT:-n/a} |"
+            echo "| Tag Exists | ${TAG_EXISTS_OUT:-n/a} |"
+            echo "| Build Artifacts | $BUILD_RESULT |"
+            echo "| Publish Artifact | $PUBLISH_RESULT ($BUNDLE_SHOWN) |"
+            echo "| Version Tag | $TAG_RESULT |"
+            [[ -z "$NOTE" ]] || echo "| Note | $NOTE |"
+            echo "| Run | [$GITHUB_RUN_ID]($RUN_URL) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  trigger-deploy-dev:
+    name: Trigger Deploy -> DEV
+    needs: ci-build
+    if: |
+      format('{0}', inputs.destroy_dab) != 'true' &&
+      inputs.sonar_only != true &&
+      (inputs.caller_event_name == 'push' || inputs.caller_event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/develop' &&
+      needs.ci-build.result == 'success' &&
+      needs.ci-build.outputs.is_snapshot == 'false'
+    uses: ./.github/workflows/dashboard-deploy-pipeline.yml
+    with:
+      runner:           org-arc-runner-set
+      target_env:       dev
+      app_source:       ${{ needs.ci-build.outputs.app_version }}
+      chain_env:        NONE
+      dry_run:          'false'
+      debug_mode:       'false'
+      dab_force_deploy: 'false'
+    secrets: inherit
+
+  trigger-deploy-tst:
+    name: Trigger Deploy -> TST
+    needs: ci-build
+    if: |
+      format('{0}', inputs.destroy_dab) != 'true' &&
+      inputs.sonar_only != true &&
+      (inputs.caller_event_name == 'push' || inputs.caller_event_name == 'workflow_dispatch') &&
+      startsWith(github.ref, 'refs/heads/release/') &&
+      needs.ci-build.result == 'success' &&
+      needs.ci-build.outputs.is_snapshot == 'false'
+    uses: ./.github/workflows/dashboard-deploy-pipeline.yml
+    with:
+      runner:           org-arc-runner-set
+      target_env:       tst
+      app_source:       ${{ needs.ci-build.outputs.app_version }}
+      chain_env:        NONE
+      dry_run:          'false'
+      debug_mode:       'false'
+      dab_force_deploy: 'false'
+    secrets: inherit
+
+  trigger-deploy-stg:
+    name: Trigger Deploy -> STG
+    needs: ci-build
+    if: |
+      format('{0}', inputs.destroy_dab) != 'true' &&
+      inputs.sonar_only != true &&
+      (inputs.caller_event_name == 'push' || inputs.caller_event_name == 'workflow_dispatch') &&
+      startsWith(github.ref, 'refs/heads/release/') &&
+      needs.ci-build.result == 'success' &&
+      needs.ci-build.outputs.is_snapshot == 'false' &&
+      needs.ci-build.outputs.stg_chain_deploy == 'yes'
+    uses: ./.github/workflows/dashboard-deploy-pipeline.yml
+    with:
+      runner:           org-arc-runner-set
+      target_env:       stg
+      app_source:       ${{ needs.ci-build.outputs.app_version }}
+      chain_env:        NONE
+      dry_run:          'false'
+      debug_mode:       'false'
+      dab_force_deploy: 'false'
+    secrets: inherit
+
+  trigger-deploy-prd:
+    name: Trigger Deploy -> PRD
+    needs: ci-build
+    if: |
+      format('{0}', inputs.destroy_dab) != 'true' &&
+      inputs.sonar_only != true &&
+      (inputs.caller_event_name == 'push' || inputs.caller_event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main' &&
+      needs.ci-build.result == 'success' &&
+      needs.ci-build.outputs.is_snapshot == 'false'
+    uses: ./.github/workflows/dashboard-deploy-pipeline.yml
+    with:
+      runner:           org-arc-runner-set
+      target_env:       prd
+      app_source:       ${{ needs.ci-build.outputs.app_version }}
+      chain_env:        NONE
+      dry_run:          'false'
+      debug_mode:       'false'
+      dab_force_deploy: 'false'
+    secrets: inherit

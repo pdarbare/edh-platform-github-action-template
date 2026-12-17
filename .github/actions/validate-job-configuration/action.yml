@@ -1,0 +1,31 @@
+name: Validate Job Configuration
+description: >
+  Validates that every Databricks job defined in resources/**/*.yml
+  is correctly registered in tags.yml and, when enabled, in notification.yml.
+  Checks JobOwner, CriticalStatus tags and webhook_notifications.
+
+inputs:
+  check_notifications:
+    description: >
+      'true' to also validate notification.yml (job registered and webhook_notifications present).
+      When 'false', only tags.yml is validated.
+    required: false
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Validate job configuration
+      shell: bash
+      env:
+        CHECK_NOTIFICATIONS: ${{ inputs.check_notifications }}
+      run: |
+        set -euo pipefail
+        ARGS=()
+        if [[ "${CHECK_NOTIFICATIONS}" != "true" ]]; then
+          ARGS+=(--skip-notifications)
+        fi
+        python3 "${GITHUB_ACTION_PATH}/validate_job_configuration.py" \
+          --resources-dir resources \
+          ${ARGS[@]+"${ARGS[@]}"}
+

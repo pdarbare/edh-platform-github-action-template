@@ -1,0 +1,24 @@
+{
+ "_doc": "the register of columns that hold a Pacific wall-clock instant stored as UTC. rule 7 of C2 reads it. a read of one of these columns must go through from_utc_timestamp(col, 'America/Los_Angeles') before a date() or a range compare, or the row lands in the wrong day.",
+ "owner": "unassigned",
+ "owner_role": "platform lead",
+ "as_of": "2026-08-07",
+ "status": "seed",
+ "evidence": "measured on bronze_oaqct.chp_so_history. the Oracle EBS source holds DATE as Pacific wall-clock with no zone. the replication writes UTC TIMESTAMP to bronze. the same so_history_id reads 2026-06-15 03:10:37 in Oracle and 2026-06-15T10:10:37Z in bronze, a 7 hour offset.",
+ "gap": "no person owns this register, so it is a seed and not the estate truth. it lists 1 schema of many. c2_r7_tz_register_resolves FAILS while owner is unassigned, so the gap is visible in the gate and is not silent.",
+ "wrapper": "from_utc_timestamp",
+ "zone": "America/Los_Angeles",
+ "columns": {
+  "bronze_oaqct": [
+   "change_date",
+   "creation_date",
+   "last_update_date",
+   "booked_date",
+   "ordered_date",
+   "request_date",
+   "promise_date",
+   "schedule_ship_date",
+   "actual_shipment_date"
+  ]
+ }
+}

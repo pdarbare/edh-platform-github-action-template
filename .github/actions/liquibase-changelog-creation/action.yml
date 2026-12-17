@@ -1,0 +1,124 @@
+name: Liquibase Changelog File Creation
+description: Generate Liquibase changelog files and commit SQL directory changes
+
+runs:
+  using: composite
+  steps:
+    - name: Generate Liquibase changelog files
+      shell: bash
+      run: |
+        set -euo pipefail
+
+        LIQUIBASE_ENABLED=$(jq -r '.Shared.liquibase_enabled // "true"' cicd/pipelines/jobConfigs.json 2>/dev/null || echo "true")
+        if [ "$(echo "$LIQUIBASE_ENABLED" | tr '[:upper:]' '[:lower:]')" = "false" ]; then
+          echo "Liquibase changelog generation disabled by Shared.liquibase_enabled=false"
+          exit 0
+        fi
+
+        mkdir -p tmp_exec tmp_exec/liquibase_config
+        cp -R "${GITHUB_ACTION_PATH}/liquibase_config/." tmp_exec/liquibase_config/
+        cp "${GITHUB_ACTION_PATH}/generate_changelog.py" tmp_exec/generate_changelog.py
+        chmod +x tmp_exec/generate_changelog.py
+
+        # pandas and jinja2 (deps of schema-mgmt-app) are pre-installed in the
+        # Docker image — no runtime venv or pip install needed.
+
+        SQL_DIR="${SQL_DIR:-src/sql}"
+        TEMP_DIR="${TEMP_DIR:-tmp/liquibase}"
+        WORKFLOW=$(jq -r '.Shared.workflow' cicd/pipelines/jobConfigs.json)
+        REPO_NAME="."
+        USERNAME="jenkins"
+
+        git config --global user.email "${GIT_AUTHOR:-github-actions[bot]@users.noreply.github.com}"
+        git config --global user.name "${GIT_AUTHOR_NAME:-github-actions[bot]}"
+        git checkout "${BRANCH_NAME}"
+
+        echo "=== Liquibase changelog generation context ==="
+        echo "BRANCH_NAME=${BRANCH_NAME}"
+        echo "APP_VERSION=${APP_VERSION:-not-set}"
+        echo "SQL_DIR=${SQL_DIR}"
+        echo "Expected SQL script structure: src/sql/<layer>/<schema>/<major.minor>/<sql_type>/deploy/<number>_<name>.sql"
+        echo "Generated changelog structure: src/sql/<layer>/release/<major.minor>/<schema>/changelog.xml"
+        echo "Existing SQL files under ${SQL_DIR}:"
+        find "$SQL_DIR" -type f -name '*.sql' | sort || true
+
+        # Do not use [ci skip] in the changelog commit message; it prevents PR checks.
+        # Changelog commits use the default checkout credentials.
+
+        git status "$SQL_DIR"
+
+        mkdir -p "$TEMP_DIR"
+        for layer in bronze txn silver gold platinum; do
+          if [ -d "$SQL_DIR/$layer" ]; then
+            echo "Processing $layer layer"
+            mkdir -p "$TEMP_DIR/$layer"
+            for subdir in ddl dml dql dcl adhoc; do
+              if [ -d "$SQL_DIR/$layer/$subdir" ]; then
+                echo "Moving $subdir from $layer to temp"
+                mv -i "$SQL_DIR/$layer/$subdir" "$TEMP_DIR/$layer/" 2>/dev/null || true
+              fi
+            done
+          fi
+        done
+
+        for layer in bronze txn silver gold platinum; do
+          if [ ! -d "$SQL_DIR/$layer" ]; then
+            echo "Skipping layer '$layer' -- folder $SQL_DIR/$layer does not exist"
+          else
+            python3 tmp_exec/generate_changelog.py --repo_name "$REPO_NAME" --medallion_layer "$layer" --app_version "$APP_VERSION" --username "$USERNAME" --workflow "$WORKFLOW"
+          fi
+        done
+
+        for layer in bronze txn silver gold platinum; do
+          if [ -d "$TEMP_DIR/$layer" ]; then
+            echo "Restoring $layer layer subdirectories"
+            for subdir in ddl dml dql dcl adhoc; do
+              if [ -d "$TEMP_DIR/$layer/$subdir" ] && [ -n "$(ls -A "$TEMP_DIR/$layer/$subdir" 2>/dev/null)" ]; then
+                echo "Restoring $subdir to $layer"
+                mv -i "$TEMP_DIR/$layer/$subdir" "$SQL_DIR/$layer/" 2>/dev/null || true
+              fi
+            done
+          fi
+        done
+
+        echo "Generated changelog files:"
+        find "$SQL_DIR" -path "*/release/*/*/changelog.xml" -type f -print 2>/dev/null | sort || true
+
+        git status "$SQL_DIR"
+        if [ -n "$(git status "$SQL_DIR" --porcelain)" ]; then
+          git add "$SQL_DIR"
+          git commit -m "Release changelogs added from github actions by user: ${USERNAME}"
+
+          echo "Pushing changelog commit to origin/${BRANCH_NAME}"
+          PUSH_OK=false
+          for attempt in 1 2 3; do
+            echo "git push attempt ${attempt}/3"
+            if git push origin "${BRANCH_NAME}"; then
+              PUSH_OK=true
+              break
+            fi
+
+            echo "WARNING: git push failed on attempt ${attempt}."
+            if [ "$attempt" -lt 3 ]; then
+              echo "Refreshing branch before retry..."
+              git fetch origin "${BRANCH_NAME}" || true
+              git rebase "origin/${BRANCH_NAME}" || git rebase --abort || true
+              sleep $((attempt * 10))
+            fi
+          done
+
+          if [ "$PUSH_OK" != "true" ]; then
+            echo "ERROR: Failed to push changelog commit after 3 attempts."
+            exit 1
+          fi
+
+          if [ -n "${GITHUB_TOKEN:-}" ]; then
+            echo "Dispatching sonar-only workflow rerun for branch ${BRANCH_NAME}"
+            curl -fsSL -X POST               -H "Accept: application/vnd.github+json"               -H "Authorization: Bearer ${GITHUB_TOKEN}"               -H "X-GitHub-Api-Version: 2022-11-28"               "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/actions/workflows/main.yml/dispatches"               -d "$(jq -n --arg ref "$BRANCH_NAME" '{ref: $ref, inputs: {target_env: "dev", DESTROY_DAB: "false", sonar_only: "true"}}')"
+          else
+            echo "WARNING: GITHUB_TOKEN is not available; skipping sonar-only workflow dispatch."
+          fi
+        else
+          echo "No changes to commit"
+        fi
+

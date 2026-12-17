@@ -1,0 +1,195 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Databricks Job Schema",
+  "description": "Validates required fields and structure for Databricks Job definitions",
+  "type": "object",
+  "required": ["resources"],
+  "properties": {
+    "resources": {
+      "type": "object",
+      "required": ["jobs"],
+      "properties": {
+        "jobs": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "$ref": "#/definitions/job"
+          }
+        }
+      },
+      "errorMessage": {
+        "required": {
+          "jobs": "Missing 'jobs' under resources. At least one job must be defined."
+        }
+      }
+    }
+  },
+  "definitions": {
+    "job": {
+      "type": "object",
+      "required": ["name", "tasks"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_]*$",
+          "errorMessage": "Job 'name' must start with a letter and contain only letters, numbers and underscores. No spaces or special characters. Example: job_data_deng_insights_drr_platinum"
+        },
+        "schedule": {
+          "type": "object",
+          "required": ["quartz_cron_expression", "timezone_id"],
+          "properties": {
+            "quartz_cron_expression": {
+              "type": "string",
+              "minLength": 1,
+              "errorMessage": "Schedule 'quartz_cron_expression' must be a valid Quartz cron string. Example: 0 0 15 ? * *"
+            },
+            "timezone_id": {
+              "type": "string",
+              "minLength": 1,
+              "errorMessage": "Schedule 'timezone_id' must be a valid IANA timezone string. Example: America/Los_Angeles"
+            },
+            "pause_status": {
+              "type": "string",
+              "pattern": "^(PAUSED|UNPAUSED|\\$\\{var\\.[a-zA-Z0-9_]+\\})$",
+              "errorMessage": "Schedule 'pause_status' must be either 'PAUSED', 'UNPAUSED', or a variable reference like '${var.dbt_scheduled_status}'."
+            }
+          },
+          "errorMessage": {
+            "required": {
+              "quartz_cron_expression": "Schedule is missing 'quartz_cron_expression'. Provide a valid Quartz cron string. Example: 0 0 15 ? * *",
+              "timezone_id": "Schedule is missing 'timezone_id'. Provide a valid IANA timezone. Example: America/Los_Angeles"
+            }
+          }
+        },
+        "tasks": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/definitions/task"
+          },
+          "errorMessage": "Job 'tasks' must be defined with at least one task."
+        },
+        "parameters": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/job_parameter"
+          },
+          "errorMessage": "Job 'parameters' must be an array of parameter objects with 'name' and 'default' fields."
+        },
+        "queue": {
+          "type": "object",
+          "required": ["enabled"],
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "errorMessage": "Queue 'enabled' must be a boolean (true or false). Example: true"
+            }
+          },
+          "errorMessage": {
+            "required": {
+              "enabled": "Queue is missing 'enabled'. Set to true or false to control job queuing. Example: enabled: true"
+            }
+          }
+        }
+      },
+      "errorMessage": {
+        "required": {
+          "name": "Job is missing a 'name'. Every job must have a name defined. Example: job_data_deng_insights_drr_platinum",
+          "tasks": "Job is missing 'tasks'. At least one task must be defined."
+        }
+      }
+    },
+    "task": {
+      "type": "object",
+      "required": ["task_key"],
+      "properties": {
+        "task_key": {
+          "type": "string",
+          "minLength": 1,
+          "errorMessage": "Task is missing a 'task_key'. Every task must have a unique key. Example: task_create_drr_refresh"
+        },
+        "notebook_task": {
+          "type": "object",
+          "required": ["notebook_path"],
+          "properties": {
+            "notebook_path": {
+              "type": "string",
+              "minLength": 1,
+              "errorMessage": "notebook_task is missing 'notebook_path'. Provide the path to the notebook. Example: ../src/notebooks/my_notebook.py"
+            }
+          },
+          "errorMessage": {
+            "required": {
+              "notebook_path": "notebook_task is missing 'notebook_path'. Provide the path to the notebook. Example: ../src/notebooks/my_notebook.py"
+            }
+          }
+        },
+        "pipeline_task": {
+          "type": "object",
+          "required": ["pipeline_id"],
+          "properties": {
+            "pipeline_id": {
+              "type": "string",
+              "minLength": 1,
+              "errorMessage": "pipeline_task is missing 'pipeline_id'. Reference the pipeline using its resource ID. Example: ${resources.pipelines.pipeline_data_deng_drr_platinum.id}"
+            },
+            "full_refresh": {
+              "type": "boolean",
+              "errorMessage": "pipeline_task 'full_refresh' must be a boolean (true or false). Example: true"
+            }
+          },
+          "errorMessage": {
+            "required": {
+              "pipeline_id": "pipeline_task is missing 'pipeline_id'. Reference the pipeline using its resource ID. Example: ${resources.pipelines.pipeline_data_deng_drr_platinum.id}"
+            }
+          }
+        },
+        "depends_on": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["task_key"],
+            "properties": {
+              "task_key": {
+                "type": "string",
+                "errorMessage": "depends_on entry is missing 'task_key'. Provide the key of the upstream task. Example: task_create_drr_refresh"
+              }
+            },
+            "errorMessage": {
+              "required": {
+                "task_key": "depends_on entry is missing 'task_key'. Provide the key of the upstream task. Example: task_create_drr_refresh"
+              }
+            }
+          }
+        }
+      },
+      "errorMessage": {
+        "required": {
+          "task_key": "Task is missing a 'task_key'. Every task must have a unique key. Example: task_create_drr_refresh"
+        }
+      }
+    },
+    "job_parameter": {
+      "type": "object",
+      "required": ["name", "default"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "errorMessage": "Job parameter is missing a 'name'. Provide the parameter name. Example: env"
+        },
+        "default": {
+          "type": "string",
+          "errorMessage": "Job parameter is missing a 'default' value. Provide the default value. Example: ${var.env}"
+        }
+      },
+      "errorMessage": {
+        "required": {
+          "name": "Job parameter is missing a 'name'. Provide the parameter name. Example: env",
+          "default": "Job parameter is missing a 'default' value. Provide the default value. Example: ${var.env}"
+        }
+      }
+    }
+  }
+}

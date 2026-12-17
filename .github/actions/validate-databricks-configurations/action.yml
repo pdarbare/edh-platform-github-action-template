@@ -1,0 +1,74 @@
+name: Validate Databricks Configurations
+description: Validate Databricks config files and optional QA gate
+
+runs:
+  using: composite
+  steps:
+    - name: Validate Databricks configurations
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p tmp_exec/quality
+        rm -rf tmp_exec/quality/*
+        cp -R "${GITHUB_ACTION_PATH}/quality/." tmp_exec/quality/
+
+        ratchet_arg() {
+          local key="$1"
+          local flag="$2"
+          local path=""
+          if [ -f cicd/pipelines/jobConfigs.json ]; then
+            path=$(jq -r --arg key "$key" '.Shared[$key] // empty' cicd/pipelines/jobConfigs.json)
+          fi
+          [ -n "$path" ] || return 0
+          if [[ ! "$path" =~ ^[A-Za-z0-9._/-]+$ || "$path" == *..* || "$path" == /* ]]; then
+            echo "ERROR: jobConfigs.json Shared.${key} must be a plain relative path inside the workspace. Got: ${path}"
+            exit 1
+          fi
+          printf ' %s %s' "$flag" "$path"
+        }
+
+        RATCHET_ARGS="$(ratchet_arg quality_ratchet_freeze_file --freeze-grandfather-file)$(ratchet_arg quality_ratchet_file --grandfather-file)"
+
+        # opt-in overwrite switch check, jobConfigs.json Shared.overwrite_switch_check = true.
+        # base - PR base branch on a pull_request run. a branch push (validate runs on feature, bugfix,
+        # hotfix pushes only) compares against its merge-base with origin/develop (origin/main for
+        # hotfix/*), so a switch in any commit of the branch counts, not only the last one.
+        # a base absent from checkout makes validate.py print NOT checked, never fail.
+        OW_ON=""
+        if [ -f cicd/pipelines/jobConfigs.json ]; then
+          OW_ON=$(jq -r '.Shared.overwrite_switch_check // empty | tostring | ascii_downcase' cicd/pipelines/jobConfigs.json)
+        fi
+        if [ "$OW_ON" = "true" ]; then
+          OW_BASE="HEAD~1"
+          OW_TARGET="${GITHUB_BASE_REF:-}"
+          if [ -z "$OW_TARGET" ]; then
+            case "${GITHUB_REF_NAME:-$(git rev-parse --abbrev-ref HEAD)}" in
+              hotfix/*) OW_TARGET="main" ;;
+              *) OW_TARGET="develop" ;;
+            esac
+          fi
+          if [[ "${OW_TARGET}" =~ ^[A-Za-z0-9._/-]+$ && "${OW_TARGET}" != *..* ]]; then
+            git fetch --no-tags -q origin "+refs/heads/${OW_TARGET}:refs/remotes/origin/${OW_TARGET}" || echo "overwrite switch - base fetch failed (${OW_TARGET})"
+            OW_MB=$(git merge-base HEAD "origin/${OW_TARGET}" 2>/dev/null || true)
+            [ -n "$OW_MB" ] && OW_BASE="$OW_MB"
+          fi
+          echo "Quality overwrite switch check: on, base ${OW_BASE}"
+          RATCHET_ARGS="${RATCHET_ARGS} --overwrite-switch-base ${OW_BASE}"
+        fi
+
+        # All packages from requirements.txt and qa/requirements.txt are pre-installed
+        # in the Docker image (pyyaml, jsonschema, sqlfluff, sqlglot and their deps).
+        # No runtime pip install needed.
+        python3 tmp_exec/quality/validate.py --input-dir . --output sonar-issues.json ${RATCHET_ARGS}
+
+        if true; then
+          set +e
+          python3 tmp_exec/quality/qa/qa_config_gate.py --input-dir .
+          QA_GATE_STATUS=$?
+          set -e
+          if [ "$QA_GATE_STATUS" -eq 0 ]; then
+            echo "GATE CLEAN"
+          else
+            echo "GATE FLAGGED - exit ${QA_GATE_STATUS}, see log above"
+          fi
+        fi

@@ -1,0 +1,1116 @@
+name: Genie Deploy Pipeline
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'Release candidate version (e.g. 1.0.0). Empty = use latest from application.properties.'
+        required: false
+        default: 'org-arc-runner-set'
+        type: string
+      app_source:
+        description: 'Version to deploy. X.Y.Z = latest tag for the trigger branch (main/prd: X.Y.Z then X.Y.Z-fix.N; other branches: X.Y.Z-rc.N). X.Y.Z-rc.N / X.Y.Z-fix.N = pin exactly (X.Y.Z-fix.0 = the final release X.Y.Z; X.Y.Z-rc.N is rejected from main / for prd). Empty = use APP_VERSION from application.properties.'
+        required: false
+        default: ''
+        type: string
+      target_env:
+        description: 'Target environment'
+        required: true
+        default: 'dev'
+        type: choice
+        options: [dev, tst, stg, prd, sbx]
+      chain_env:
+        description: 'Next env to auto-deploy after success (NONE = stop)'
+        required: false
+        default: 'NONE'
+        type: string
+      dry_run:
+        description: 'Dry run -- skip actual deploy'
+        required: false
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
+      debug_mode:
+        description: 'Enable verbose/debug logging'
+        required: false
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
+      dab_force_deploy:
+        description: 'Force DAB re-deploy even if no changes detected'
+        required: false
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
+
+  workflow_call:
+    inputs:
+      runner:
+        required: false
+        type: string
+        default: org-arc-runner-set
+      app_source:
+        required: false
+        type: string
+        default: ''
+      target_env:
+        required: true
+        type: string
+      chain_env:
+        required: false
+        type: string
+        default: 'NONE'
+      dry_run:
+        required: false
+        type: string
+        default: 'false'
+      debug_mode:
+        required: false
+        type: string
+        default: 'false'
+      dab_force_deploy:
+        required: false
+        type: string
+        default: 'false'
+
+# concurrency:
+#   group: deploy-${{ github.ref }}-${{ inputs.target_env }}
+#   cancel-in-progress: false
+
+env:
+  AWS_REGION:            us-west-2
+  ARTIFACT_STORE_BUCKET: edh-platform-dev-us-west-2-databricks-artifact-store
+
+jobs:
+  prepare:
+    name: Prepare -> ${{ inputs.target_env }}
+    runs-on: ${{ inputs.target_env }}-${{ inputs.runner }}
+    timeout-minutes: 45
+    environment:
+      name: ${{ inputs.target_env }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve app_source version
+        id: resolve_version
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_SOURCE="${{ inputs.app_source }}"
+          TARGET_ENV="${{ inputs.target_env }}"
+          TRIGGER_REF="${{ github.ref }}"
+          TRIGGER_BRANCH="${TRIGGER_REF#refs/heads/}"
+
+          echo ""
+          echo "  Resolve app_source"
+          echo "  Input app_source : '${APP_SOURCE}'"
+          echo "  Target Env       : $TARGET_ENV"
+          echo "  Trigger Branch   : $TRIGGER_BRANCH"
+          echo ""
+
+          if [ -n "$APP_SOURCE" ]; then
+            echo "  app_source provided -- using input value: $APP_SOURCE"
+            APP_SOURCE="${APP_SOURCE#v}"
+            APP_SOURCE="${APP_SOURCE%-SNAPSHOT}"
+          else
+            echo "  app_source is empty -- resolving from application.properties..."
+
+            case "$TARGET_ENV" in
+              dev)     READ_BRANCH="origin/develop"           ;;
+              tst|stg) READ_BRANCH="origin/${TRIGGER_BRANCH}" ;;
+              prd)     READ_BRANCH="origin/main"              ;;
+              sbx)     READ_BRANCH="origin/${TRIGGER_BRANCH}" ;;
+              *)       READ_BRANCH="origin/${TRIGGER_BRANCH}" ;;
+            esac
+
+            echo "  Reading application.properties from : $READ_BRANCH"
+
+            APP_SOURCE=$(git show "${READ_BRANCH}:application.properties" 2>/dev/null \
+              | grep '^APP_VERSION=' \
+              | cut -d'=' -f2 \
+              | tr -d '[:space:]') || true
+
+            if [ -z "$APP_SOURCE" ]; then
+              echo "::error:: Could not resolve app_source from '${READ_BRANCH}:application.properties'."
+              echo "::error::   Please ensure application.properties exists on branch: ${READ_BRANCH}"
+              echo "::error::   Or provide app_source explicitly as an input."
+              exit 1
+            fi
+
+            APP_SOURCE="${APP_SOURCE%-SNAPSHOT}"
+            echo "  Resolved app_source from application.properties: $APP_SOURCE"
+          fi
+
+          echo ""
+          echo "  Final app_source : $APP_SOURCE"
+          echo "  Final app_tag    : v${APP_SOURCE}"
+
+          echo "APP_SOURCE=${APP_SOURCE}" >> "$GITHUB_ENV"
+          echo "app_source=${APP_SOURCE}" >> "$GITHUB_OUTPUT"
+          echo "app_tag=v${APP_SOURCE}"   >> "$GITHUB_OUTPUT"
+
+      #  Resolve the artifact/tag to deploy -- X.Y.Z-rc.N / X.Y.Z-fix.N / X.Y.Z (see tag scheme below)
+      - name: Resolve deploy artifact version
+        id: resolve_deploy_version
+        shell: bash
+        run: |
+          set -euo pipefail
+          INPUT_VERSION="${APP_SOURCE#v}"
+          TARGET_ENV="${{ inputs.target_env }}"
+          TRIGGER_BRANCH="${GITHUB_REF_NAME}"
+
+          # Tag scheme:
+          #   vX.Y.Z-rc.N   release candidate (built from develop / release/*)
+          #   vX.Y.Z        final release     (main, merged from release/*)
+          #   vX.Y.Z-fix.N  hotfix            (main, merged from hotfix/*)
+          #   X.Y.Z-fix.0   is NOT a tag: it means the final release vX.Y.Z
+          #   X.Y.Z-rc.N    is NOT allowed from main / for prd (release candidates never go to production)
+          if [[ "$INPUT_VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-(rc|fix)\.([0-9]+)$ ]]; then
+            BASE_VERSION="${BASH_REMATCH[1]}"
+            VERSION_KIND="${BASH_REMATCH[2]}"
+            VERSION_N=$((10#${BASH_REMATCH[3]}))
+
+            # -- rc tags are never deployed from main / to prd ------------------
+            if [[ "$VERSION_KIND" == "rc" && ( "$TRIGGER_BRANCH" == "main" || "$TARGET_ENV" == "prd" ) ]]; then
+              echo "::error::[FAILED] DEPLOY FAILED - release candidate '${INPUT_VERSION}' cannot be deployed from main / to prd."
+              echo "::error::   Trigger Branch : $TRIGGER_BRANCH"
+              echo "::error::   Target Env     : $TARGET_ENV"
+              echo "::error::   app_source     : $INPUT_VERSION"
+              echo "::error::   Use ${BASE_VERSION} (final release) or ${BASE_VERSION}-fix.N (hotfix) instead."
+              exit 1
+            fi
+
+            if [[ "$VERSION_KIND" == "fix" && "$VERSION_N" -eq 0 ]]; then
+              # -- X.Y.Z-fix.0 -> the final release vX.Y.Z --------------------------
+              DEPLOY_VERSION="$BASE_VERSION"
+              echo "  '${INPUT_VERSION}' means the final release -- using v${DEPLOY_VERSION}"
+            else
+              # -- Explicit rc/fix version (e.g. 1.0.0-rc.2) -> deploy exactly this version --
+              DEPLOY_VERSION="$INPUT_VERSION"
+              echo "  Explicit ${VERSION_KIND} version provided -- pinning to exactly v${DEPLOY_VERSION}"
+            fi
+          elif [[ "$INPUT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            # -- Base version (e.g. 1.0.0) -> resolve the latest tag for the trigger branch --
+            #    main (or prd)       -> vX.Y.Z, then the latest vX.Y.Z-fix.N once any exist
+            #    develop / release/* -> latest vX.Y.Z-rc.N, else vX.Y.Z
+            BASE_VERSION="$INPUT_VERSION"
+            if [[ "$TRIGGER_BRANCH" == "main" || "$TARGET_ENV" == "prd" ]]; then KIND="fix"; else KIND="rc"; fi
+            PREFIX="v${BASE_VERSION}-${KIND}."
+            LATEST_N=$(git ls-remote --tags origin 2>/dev/null \
+              | awk '{print $2}' \
+              | sed -e 's|refs/tags/||' -e 's|\^{}||' \
+              | awk -v p="$PREFIX" 'index($0, p) == 1 { s = substr($0, length(p) + 1); if (s ~ /^[0-9]+$/) print s }' \
+              | sort -n | uniq | tail -1) || true
+
+            if [ -n "${LATEST_N:-}" ]; then
+              DEPLOY_VERSION="${BASE_VERSION}-${KIND}.${LATEST_N}"
+              echo "  Found ${KIND} tags for v${BASE_VERSION} -- latest is v${DEPLOY_VERSION}"
+            else
+              DEPLOY_VERSION="$BASE_VERSION"
+              echo "  No ${KIND} tags for v${BASE_VERSION} -- using base version v${DEPLOY_VERSION}"
+            fi
+          else
+            echo "::error::Invalid app_source '${INPUT_VERSION}'. Expected X.Y.Z, X.Y.Z-rc.N or X.Y.Z-fix.N."
+            exit 1
+          fi
+
+          # Every other step (branch/ceiling checks, Liquibase, databricks.yml)
+          # keeps using the base version; only tag checkout + artifact use DEPLOY_VERSION.
+          APP_SOURCE="$BASE_VERSION"
+          echo "APP_SOURCE=${APP_SOURCE}" >> "$GITHUB_ENV"
+
+          echo "  APP_SOURCE     : $APP_SOURCE"
+          echo "  DEPLOY_VERSION : $DEPLOY_VERSION"
+          echo "  DEPLOY_TAG     : v${DEPLOY_VERSION}"
+          echo "DEPLOY_VERSION=${DEPLOY_VERSION}"   >> "$GITHUB_ENV"
+          echo "DEPLOY_TAG=v${DEPLOY_VERSION}"      >> "$GITHUB_ENV"
+          echo "deploy_version=${DEPLOY_VERSION}"   >> "$GITHUB_OUTPUT"
+          echo "deploy_tag=v${DEPLOY_VERSION}"      >> "$GITHUB_OUTPUT"
+
+      - name: "[Check 1] Validate trigger branch matches target environment"
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARGET_ENV="${{ inputs.target_env }}"
+          TRIGGER_REF="${{ github.ref }}"
+          TRIGGER_BRANCH="${TRIGGER_REF#refs/heads/}"
+
+          echo ""
+          echo "[Check 1] Trigger branch vs target environment"
+          echo ""
+          echo "  Target Env     : $TARGET_ENV"
+          echo "  Trigger Branch : $TRIGGER_BRANCH"
+          echo "  APP_SOURCE     : $APP_SOURCE"
+          echo ""
+          echo "  Policy:"
+          echo "    dev -> must trigger from : develop"
+          echo "    tst -> must trigger from : release/*"
+          echo "    stg -> must trigger from : release/*"
+          echo "    prd -> must trigger from : main"
+          echo "    sbx -> no restriction"
+          echo ""
+
+          case "$TARGET_ENV" in
+
+            dev)
+              if [[ "$TRIGGER_BRANCH" != "develop" ]]; then
+                echo "::error:: BUILD FAILED - Wrong trigger branch for DEV deployment."
+                echo "::error::   Target Env     : $TARGET_ENV"
+                echo "::error::   Trigger Branch : $TRIGGER_BRANCH"
+                echo "::error::   Expected       : develop"
+                echo "::error::   DEV deployments must be triggered from the 'develop' branch."
+                exit 1
+              fi
+              echo "[Check 1]  DEV -- trigger branch is 'develop' "
+              ;;
+
+            tst|stg)
+              if [[ ! "$TRIGGER_BRANCH" =~ ^release/ ]]; then
+                echo "::error:: BUILD FAILED - Wrong trigger branch for $TARGET_ENV deployment."
+                echo "::error::   Target Env     : $TARGET_ENV"
+                echo "::error::   Trigger Branch : $TRIGGER_BRANCH"
+                echo "::error::   Expected       : release/*"
+                echo "::error::   $TARGET_ENV deployments must be triggered from a 'release/*' branch."
+                echo "::error::   Example        : release/v1.2.0"
+                exit 1
+              fi
+
+              APP_MAJOR=$(echo "$APP_SOURCE" | cut -d'.' -f1)
+              APP_MINOR=$(echo "$APP_SOURCE" | cut -d'.' -f2)
+              BRANCH_VERSION=$(echo "$TRIGGER_BRANCH" | sed 's|release/v||')
+              BRANCH_MAJOR=$(echo "$BRANCH_VERSION"   | cut -d'.' -f1)
+              BRANCH_MINOR=$(echo "$BRANCH_VERSION"   | cut -d'.' -f2)
+
+              echo "[Check 1] Release branch version : ${BRANCH_MAJOR}.${BRANCH_MINOR}"
+              echo "[Check 1] APP_SOURCE major.minor : ${APP_MAJOR}.${APP_MINOR}"
+
+              if [[ "$BRANCH_MAJOR" != "$APP_MAJOR" || "$BRANCH_MINOR" != "$APP_MINOR" ]]; then
+                echo "::error:: BUILD FAILED - Release branch version does not match APP_SOURCE."
+                echo "::error::   Target Env             : $TARGET_ENV"
+                echo "::error::   Trigger Branch         : $TRIGGER_BRANCH"
+                echo "::error::   Branch major.minor     : ${BRANCH_MAJOR}.${BRANCH_MINOR}"
+                echo "::error::   APP_SOURCE             : $APP_SOURCE"
+                echo "::error::   APP_SOURCE major.minor : ${APP_MAJOR}.${APP_MINOR}"
+                echo "::error::   The release branch major.minor must match the APP_SOURCE version."
+                echo "::error::   Expected branch        : release/v${APP_MAJOR}.${APP_MINOR}.x"
+                exit 1
+              fi
+              echo "[Check 1]  $TARGET_ENV -- trigger branch '$TRIGGER_BRANCH' matches APP_SOURCE '${APP_MAJOR}.${APP_MINOR}.x' "
+              ;;
+
+            prd)
+              if [[ "$TRIGGER_BRANCH" != "main" ]]; then
+                echo "::error:: BUILD FAILED - Wrong trigger branch for PRD deployment."
+                echo "::error::   Target Env     : $TARGET_ENV"
+                echo "::error::   Trigger Branch : $TRIGGER_BRANCH"
+                echo "::error::   Expected       : main"
+                echo "::error::   PRD deployments must be triggered from the 'main' branch."
+                exit 1
+              fi
+              echo "[Check 1]  PRD -- trigger branch is 'main' "
+              ;;
+
+            sbx)
+              echo "[Check 1]  SBX -- no branch restriction applied."
+              ;;
+
+            *)
+              echo "[Check 1]   Unknown environment '$TARGET_ENV' -- skipping branch check."
+              ;;
+          esac
+
+          echo ""
+          echo "[Check 1]  Trigger branch validation passed."
+          echo "   Target Env     : $TARGET_ENV"
+          echo "   Trigger Branch : $TRIGGER_BRANCH"
+
+      - name: "[Check 2] Validate tag exists on remote"
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_TAG="${DEPLOY_TAG:-v${APP_SOURCE}}"
+
+          echo ""
+          echo "[Check 2] Tag existence check"
+          echo ""
+          echo "  APP_SOURCE     : $APP_SOURCE"
+          echo "  DEPLOY_VERSION : ${DEPLOY_VERSION:-$APP_SOURCE}"
+          echo "  APP_TAG        : $APP_TAG"
+
+          EXISTING_TAGS=$(git ls-remote --tags origin 2>/dev/null \
+            | awk '{print $2}' \
+            | sed 's|refs/tags/||' \
+            | sed 's|\^{}||')
+
+          if ! echo "$EXISTING_TAGS" | grep -qx "$APP_TAG"; then
+            echo "::error:: BUILD FAILED - Tag '$APP_TAG' does not exist on remote."
+            echo "::error::   APP_SOURCE  : $APP_SOURCE"
+            echo "::error::   APP_TAG     : $APP_TAG"
+            echo "::error::   The tag must exist before deploying to any environment."
+            echo "::error::   Please ensure the build pipeline has run and created the tag."
+            echo "::error::   Recent available tags:"
+            echo "$EXISTING_TAGS" | grep '^v' | sort -V | tail -10 | while read -r t; do
+              echo "::error::     - $t"
+            done
+            exit 1
+          fi
+          echo "[Check 2]  Tag '$APP_TAG' exists on remote -- safe to proceed."
+
+      - name: "[Check 3] Validate app_source version against application.properties"
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARGET_ENV="${{ inputs.target_env }}"
+          TRIGGER_REF="${{ github.ref }}"
+          TRIGGER_BRANCH="${TRIGGER_REF#refs/heads/}"
+
+          echo ""
+          echo "[Check 3] Version ceiling check against application.properties"
+          echo ""
+          echo "  Target Env     : $TARGET_ENV"
+          echo "  APP_SOURCE     : $APP_SOURCE"
+          echo "  Trigger Branch : $TRIGGER_BRANCH"
+
+          version_gte() {
+            local v1="${1#v}" v2="${2#v}"
+            v1="${v1%-SNAPSHOT}" ; v2="${v2%-SNAPSHOT}"
+            IFS='.' read -ra A <<< "$v1"
+            IFS='.' read -ra B <<< "$v2"
+            local i
+            for (( i=0; i<${#B[@]}; i++ )); do
+              local a="${A[$i]:-0}" b="${B[$i]:-0}"
+              if (( a < b )); then return 1; fi
+              if (( a > b )); then return 0; fi
+            done
+            return 0
+          }
+
+          case "$TARGET_ENV" in
+            dev)     READ_BRANCH="origin/develop"           ;;
+            tst|stg) READ_BRANCH="origin/${TRIGGER_BRANCH}" ;;
+            prd)     READ_BRANCH="origin/main"              ;;
+            sbx)     READ_BRANCH="origin/${TRIGGER_BRANCH}" ;;
+            *)       READ_BRANCH="origin/${TRIGGER_BRANCH}" ;;
+          esac
+
+          echo "  Reading from   : $READ_BRANCH"
+
+          BRANCH_APP_VERSION=$(git show "${READ_BRANCH}:application.properties" 2>/dev/null \
+            | grep '^APP_VERSION=' \
+            | cut -d'=' -f2 \
+            | tr -d '[:space:]') || true
+
+          if [ -z "$BRANCH_APP_VERSION" ]; then
+            echo "::error:: BUILD FAILED - Could not read APP_VERSION from '${READ_BRANCH}'."
+            echo "::error::   Please ensure application.properties exists on branch: ${READ_BRANCH}"
+            exit 1
+          fi
+
+          BRANCH_VERSION_CLEAN="${BRANCH_APP_VERSION%-SNAPSHOT}"
+
+          echo "  Branch APP_VERSION (raw)   : $BRANCH_APP_VERSION"
+          echo "  Branch APP_VERSION (clean) : $BRANCH_VERSION_CLEAN"
+          echo "  Deploy APP_SOURCE          : $APP_SOURCE"
+          echo ""
+
+          if ! version_gte "$BRANCH_VERSION_CLEAN" "$APP_SOURCE"; then
+            echo "::error:: BUILD FAILED - Deploy version is HIGHER than application.properties version."
+            echo "::error::   Target Env              : $TARGET_ENV"
+            echo "::error::   Branch                  : $READ_BRANCH"
+            echo "::error::   Branch APP_VERSION      : $BRANCH_APP_VERSION"
+            echo "::error::   Deploy APP_SOURCE       : $APP_SOURCE"
+            echo "::error::   Deploy version must be equal to or less than the branch APP_VERSION."
+            echo "::error::   Please deploy a version <= $BRANCH_VERSION_CLEAN"
+            exit 1
+          fi
+
+          echo "[Check 3]  Deploy version '$APP_SOURCE' is valid."
+          echo "           Branch APP_VERSION : $BRANCH_VERSION_CLEAN"
+          echo "           Deploy APP_SOURCE  : $APP_SOURCE"
+          echo "           $APP_SOURCE <= $BRANCH_VERSION_CLEAN "
+
+      - name: Resolve environment config
+        shell: bash
+        run: |
+          set -euo pipefail
+          ENV="${{ inputs.target_env }}"
+          DOMAIN=$(jq -r '.Shared.domain'    cicd/pipelines/jobConfigs.json)
+          WORKFLOW=$(jq -r '.Shared.workflow' cicd/pipelines/jobConfigs.json)
+          DB_HOST=$(jq -r --arg env "$ENV" '.[$env]' cicd/pipelines/databricksHosts.json | sed 's|/$||')
+          echo "ENV=$ENV"                     >> "$GITHUB_ENV"
+          echo "DOMAIN=$DOMAIN"               >> "$GITHUB_ENV"
+          echo "WORKFLOW=$WORKFLOW"           >> "$GITHUB_ENV"
+          echo "DB_HOST=$DB_HOST"             >> "$GITHUB_ENV"
+          echo "DATABRICKS_HOST=$DB_HOST"     >> "$GITHUB_ENV"
+          echo "ENV:$ENV  DOMAIN:$DOMAIN  WORKFLOW:$WORKFLOW  DB_HOST:$DB_HOST"
+          if ! command -v terraform >/dev/null 2>&1; then
+            echo "::error::Terraform is not installed on the runner image."
+            exit 1
+          fi
+          TERRAFORM_BIN="$(command -v terraform)"
+          TERRAFORM_VERSION="$(terraform version -json 2>/dev/null | jq -r '.terraform_version' 2>/dev/null || terraform version | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')"
+          echo "Terraform binary  : $TERRAFORM_BIN"
+          echo "Terraform version : $TERRAFORM_VERSION"
+          echo "DATABRICKS_TF_EXEC_PATH=$TERRAFORM_BIN"   >> "$GITHUB_ENV"
+          echo "DATABRICKS_TF_VERSION=$TERRAFORM_VERSION" >> "$GITHUB_ENV"
+
+      - name: Resolve Databricks secret context
+        id: databricks_context
+        shell: bash
+        run: |
+          set -euo pipefail
+          DOMAIN_UPPER=$(jq -er '.Shared.domain' cicd/pipelines/jobConfigs.json | tr '[:lower:]' '[:upper:]')
+          ENV_UPPER=$(echo "${{ inputs.target_env }}" | tr '[:lower:]' '[:upper:]')
+          echo "domain_upper=$DOMAIN_UPPER" >> "$GITHUB_OUTPUT"
+          echo "env_upper=$ENV_UPPER"       >> "$GITHUB_OUTPUT"
+          echo "Using Databricks secret prefix: EDH_DBXWF_${DOMAIN_UPPER}_${ENV_UPPER}_*"
+
+      - name: Configure Databricks
+        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/configure-databricks@v1.0.25
+        with:
+          target_env: ${{ inputs.target_env }}
+          profile: DEFAULT
+        env:
+          DATABRICKS_CLIENT_ID:     ${{ secrets[format('EDH_DBXWF_{0}_{1}_CLIENT_ID',     steps.databricks_context.outputs.domain_upper, steps.databricks_context.outputs.env_upper)] }}
+          DATABRICKS_CLIENT_SECRET: ${{ secrets[format('EDH_DBXWF_{0}_{1}_CLIENT_SECRET', steps.databricks_context.outputs.domain_upper, steps.databricks_context.outputs.env_upper)] }}
+
+      - name: Configure AWS Credentials via Role Chaining
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.EDH_ARTIFACT_AWS_DENG_ROLE_ARN }}
+          role-chaining: false
+          aws-region: us-west-2
+
+      - name: Checkout tag v${{ env.DEPLOY_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APP_TAG="${DEPLOY_TAG}"
+
+          echo ""
+          echo "  Checkout Tag"
+          echo "  APP_SOURCE     : $APP_SOURCE"
+          echo "  DEPLOY_VERSION : $DEPLOY_VERSION"
+          echo "  APP_TAG        : $APP_TAG"
+          echo ""
+
+          echo "  Fetching tags from remote..."
+          git fetch --tags --force origin
+
+          if ! git tag --list | grep -qx "$APP_TAG"; then
+            echo "::error:: Tag '$APP_TAG' not found after fetch."
+            echo "::error::   APP_SOURCE : $APP_SOURCE"
+            echo "::error::   APP_TAG    : $APP_TAG"
+            echo "::error::   Available tags:"
+            git tag --list | grep '^v' | sort -V | tail -10 | while read -r t; do
+              echo "::error::     - $t"
+            done
+            exit 1
+          fi
+
+          echo "  Tag '$APP_TAG' found -- checking out..."
+          git checkout "tags/${APP_TAG}"
+
+          echo ""
+          echo "   Checkout details "
+          echo "  Tag        : $APP_TAG"
+          echo "  Commit SHA : $(git rev-parse HEAD)"
+          echo "  Commit msg : $(git log -1 --pretty=format:'%s')"
+          echo "  Commit date: $(git log -1 --pretty=format:'%ci')"
+          echo "  Author     : $(git log -1 --pretty=format:'%an <%ae>')"
+          echo "  "
+          echo ""
+          echo "   Successfully checked out tag '$APP_TAG'"
+
+      - name: Retrieve Databricks Asset Bundle from S3
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUNDLE_NAME="${WORKFLOW}-dab-${DEPLOY_VERSION}.zip"
+          [ -n "${BUNDLE_NAME:-}" ] || { echo "ERROR: could not resolve bundle name"; exit 1; }
+          S3_URI="s3://${ARTIFACT_STORE_BUCKET}/${DOMAIN}/${WORKFLOW}/${BUNDLE_NAME}"
+          echo "Downloading: $S3_URI"
+          mkdir -p tmp
+          aws s3 cp "$S3_URI" "tmp/${BUNDLE_NAME}" --region "$AWS_REGION"
+          unzip -o "tmp/${BUNDLE_NAME}"
+          rm "tmp/${BUNDLE_NAME}"
+          echo "Bundle extracted: $BUNDLE_NAME"
+
+      - name: Databricks bundle validate and summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          BRANCH_NAME="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
+          FOLDER_BRANCH_NAME=$(echo "$BRANCH_NAME" | tr '/' '_')
+          MODI_BRANCH_NAME=$(echo "$BRANCH_NAME" | sed 's|.*/||')
+          sed -i \
+            -e "s|VERSION_TAG|${APP_SOURCE}|g" \
+            -e "s|%%%BRANCH_NAME%%%|${BRANCH_NAME}|g" \
+            -e "s|%%%FOLDER_BRANCH_NAME%%%|${FOLDER_BRANCH_NAME}|g" \
+            -e "s|%%%MODI_BRANCH_NAME%%%|${MODI_BRANCH_NAME}|g" \
+            databricks.yml
+          echo "databricks.yml patched (app_source=${APP_SOURCE})"
+          echo "=== bundle validate ==="
+          databricks bundle validate --target "${{ inputs.target_env }}"
+          echo "=== bundle summary ==="
+          rm -rf .scanner .scannerwork .sonar && rm -f sonar-issues.json
+          databricks bundle summary --target "${{ inputs.target_env }}"
+          echo "=== bundle plan ==="
+          databricks bundle plan --target "${{ inputs.target_env }}"
+
+  #  Await Approval 
+  await-approval:
+    name: Await Approval -> ${{ inputs.target_env }}
+    needs: prepare
+    runs-on: ${{ inputs.target_env }}-${{ inputs.runner }}
+    #  timeout-minutes here only applies AFTER approval is granted 
+    timeout-minutes: 5
+    if: inputs.target_env == 'prd'
+    environment:
+      name: ${{ inputs.target_env }}-approver
+    steps:
+      - name: Approval granted
+        shell: bash
+        run: |
+          # Fetch the approver from the GitHub API
+          APPROVER=$(curl -s \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/approvals" \
+            | jq -r '[.[] | select(.state == "approved")] | last | .user.login // "unknown"')
+
+          echo ""
+          echo "   Deployment approved"
+          echo "  Approved by : ${APPROVER}"
+          echo "  Target Env  : ${{ inputs.target_env }}"
+          echo "  Triggered by: ${{ github.actor }}"
+          echo "  Timestamp   : $(date -u)"
+          echo ""
+          echo "  Proceeding to deploy..."
+          echo "APPROVED_BY=${APPROVER}" >> "$GITHUB_ENV"
+
+  #  Deploy 
+  deploy:
+    name: Deploy -> ${{ inputs.target_env }}
+    needs: [prepare, await-approval]
+    runs-on: ${{ inputs.target_env }}-${{ inputs.runner }}
+    timeout-minutes: 45
+    if: |
+      always() &&
+      needs.prepare.result == 'success' &&
+      (needs.await-approval.result == 'success' || needs.await-approval.result == 'skipped')
+    environment:
+      name: ${{ inputs.target_env }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          sparse-checkout: |
+            cicd/
+            databricks.yml
+
+      # Only one deploy per target env should touch the workspace at a time. If another run in this
+      # repo (the develop/release build's deploy, a manual dispatch, a chained deploy...) already has a
+      # "Deploy -> <env>" job in progress for the same env, wait for it to finish before starting.
+      # Only jobs that started EARLIER than this one are waited for, so two runs that start together
+      # cannot end up waiting on each other. Needs the token to have `actions: read`.
+      - name: Check for parallel deployments
+        if: inputs.dry_run != 'true'
+        shell: bash
+        env:
+          GH_TOKEN:              ${{ secrets.GITHUB_TOKEN }}
+          PARALLEL_WAIT_MAX_SEC: '1200'
+          PARALLEL_POLL_SEC:     '30'
+        run: |
+          set -euo pipefail
+          TARGET="${{ inputs.target_env }}"
+          API="https://api.github.com/repos/${GITHUB_REPOSITORY}/actions"
+          JOB_RE='(^|/ )Deploy -> '
+
+          api_get() {
+            curl -sS -f \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" "$1"
+          }
+
+          # Start time of this run's own Deploy job (used to decide who was first)
+          MY_START=""
+          if MY_JOBS=$(api_get "${API}/runs/${GITHUB_RUN_ID}/jobs?per_page=100"); then
+            MY_START=$(echo "$MY_JOBS" | jq -r --arg re "$JOB_RE" --arg env "$TARGET" '
+              [.jobs[] | select(.status == "in_progress") | select(.name | test($re + $env + "$"; "i"))]
+              | first | .started_at // empty')
+          fi
+          echo "Target env       : $TARGET"
+          echo "This run / start : ${GITHUB_RUN_ID} / ${MY_START:-unknown}"
+
+          # Prints one line per Deploy job (same env) that is running and started before this one.
+          # Returns 1 if the GitHub API cannot be queried.
+          find_running() {
+            local runs ids id jobs
+            runs=$(api_get "${API}/runs?status=in_progress&per_page=100") || return 1
+            ids=$(echo "$runs" | jq -r --arg me "$GITHUB_RUN_ID" \
+              '.workflow_runs[] | select((.id | tostring) != $me) | .id')
+            for id in $ids; do
+              jobs=$(api_get "${API}/runs/${id}/jobs?per_page=100") || return 1
+              echo "$jobs" | jq -r --arg re "$JOB_RE" --arg env "$TARGET" \
+                --arg mystart "$MY_START" --arg me "$GITHUB_RUN_ID" '
+                .jobs[]
+                | select(.status == "in_progress")
+                | select(.name | test($re + $env + "$"; "i"))
+                | select(
+                    if $mystart == "" then .run_id < ($me | tonumber)
+                    else (.started_at < $mystart or (.started_at == $mystart and .run_id < ($me | tonumber)))
+                    end)
+                | "run \(.run_id) | \(.name) | started \(.started_at) | \(.html_url)"'
+            done
+          }
+
+          WAIT_START=$(date +%s)
+          while true; do
+            if ! RUNNING=$(find_running); then
+              echo "::warning::Could not query GitHub for running deployments (does the token have 'actions: read'?) -- skipping the parallel deployment check."
+              exit 0
+            fi
+            if [ -z "$RUNNING" ]; then
+              echo "No other deployment to '${TARGET}' is running -- proceeding."
+              exit 0
+            fi
+
+            ELAPSED=$(( $(date +%s) - WAIT_START ))
+            echo "Another deployment to '${TARGET}' is already running:"
+            echo "$RUNNING" | sed 's/^/  /'
+            if [ "$ELAPSED" -ge "$PARALLEL_WAIT_MAX_SEC" ]; then
+              echo "::error::Gave up after ${ELAPSED}s -- another deployment to '${TARGET}' is still running. Re-run this deploy once it has finished."
+              exit 1
+            fi
+            echo "Waiting ${PARALLEL_POLL_SEC}s before checking again (waited ${ELAPSED}s of max ${PARALLEL_WAIT_MAX_SEC}s)..."
+            sleep "$PARALLEL_POLL_SEC"
+          done
+
+      - name: Resolve app_source for deploy job
+        id: resolve_version
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP_SOURCE="${{ inputs.app_source }}"
+          TARGET_ENV="${{ inputs.target_env }}"
+          TRIGGER_REF="${{ github.ref }}"
+          TRIGGER_BRANCH="${TRIGGER_REF#refs/heads/}"
+
+          if [ -n "$APP_SOURCE" ]; then
+            APP_SOURCE="${APP_SOURCE#v}"
+            APP_SOURCE="${APP_SOURCE%-SNAPSHOT}"
+          else
+            case "$TARGET_ENV" in
+              dev)     READ_BRANCH="origin/develop"           ;;
+              tst|stg) READ_BRANCH="origin/${TRIGGER_BRANCH}" ;;
+              prd)     READ_BRANCH="origin/main"              ;;
+              sbx)     READ_BRANCH="origin/${TRIGGER_BRANCH}" ;;
+              *)       READ_BRANCH="origin/${TRIGGER_BRANCH}" ;;
+            esac
+            APP_SOURCE=$(git show "${READ_BRANCH}:application.properties" 2>/dev/null \
+              | grep '^APP_VERSION=' \
+              | cut -d'=' -f2 \
+              | tr -d '[:space:]') || true
+            APP_SOURCE="${APP_SOURCE%-SNAPSHOT}"
+          fi
+
+          echo "APP_SOURCE=${APP_SOURCE}" >> "$GITHUB_ENV"
+          echo "Resolved APP_SOURCE: $APP_SOURCE"
+
+      #  Resolve the artifact/tag to deploy -- X.Y.Z-rc.N / X.Y.Z-fix.N / X.Y.Z (see tag scheme below)
+      - name: Resolve deploy artifact version
+        id: resolve_deploy_version
+        shell: bash
+        run: |
+          set -euo pipefail
+          INPUT_VERSION="${APP_SOURCE#v}"
+          TARGET_ENV="${{ inputs.target_env }}"
+          TRIGGER_BRANCH="${GITHUB_REF_NAME}"
+
+          # Tag scheme:
+          #   vX.Y.Z-rc.N   release candidate (built from develop / release/*)
+          #   vX.Y.Z        final release     (main, merged from release/*)
+          #   vX.Y.Z-fix.N  hotfix            (main, merged from hotfix/*)
+          #   X.Y.Z-fix.0   is NOT a tag: it means the final release vX.Y.Z
+          #   X.Y.Z-rc.N    is NOT allowed from main / for prd (release candidates never go to production)
+          if [[ "$INPUT_VERSION" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-(rc|fix)\.([0-9]+)$ ]]; then
+            BASE_VERSION="${BASH_REMATCH[1]}"
+            VERSION_KIND="${BASH_REMATCH[2]}"
+            VERSION_N=$((10#${BASH_REMATCH[3]}))
+
+            # -- rc tags are never deployed from main / to prd ------------------
+            if [[ "$VERSION_KIND" == "rc" && ( "$TRIGGER_BRANCH" == "main" || "$TARGET_ENV" == "prd" ) ]]; then
+              echo "::error::[FAILED] DEPLOY FAILED - release candidate '${INPUT_VERSION}' cannot be deployed from main / to prd."
+              echo "::error::   Trigger Branch : $TRIGGER_BRANCH"
+              echo "::error::   Target Env     : $TARGET_ENV"
+              echo "::error::   app_source     : $INPUT_VERSION"
+              echo "::error::   Use ${BASE_VERSION} (final release) or ${BASE_VERSION}-fix.N (hotfix) instead."
+              exit 1
+            fi
+
+            if [[ "$VERSION_KIND" == "fix" && "$VERSION_N" -eq 0 ]]; then
+              # -- X.Y.Z-fix.0 -> the final release vX.Y.Z --------------------------
+              DEPLOY_VERSION="$BASE_VERSION"
+              echo "  '${INPUT_VERSION}' means the final release -- using v${DEPLOY_VERSION}"
+            else
+              # -- Explicit rc/fix version (e.g. 1.0.0-rc.2) -> deploy exactly this version --
+              DEPLOY_VERSION="$INPUT_VERSION"
+              echo "  Explicit ${VERSION_KIND} version provided -- pinning to exactly v${DEPLOY_VERSION}"
+            fi
+          elif [[ "$INPUT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            # -- Base version (e.g. 1.0.0) -> resolve the latest tag for the trigger branch --
+            #    main (or prd)       -> vX.Y.Z, then the latest vX.Y.Z-fix.N once any exist
+            #    develop / release/* -> latest vX.Y.Z-rc.N, else vX.Y.Z
+            BASE_VERSION="$INPUT_VERSION"
+            if [[ "$TRIGGER_BRANCH" == "main" || "$TARGET_ENV" == "prd" ]]; then KIND="fix"; else KIND="rc"; fi
+            PREFIX="v${BASE_VERSION}-${KIND}."
+            LATEST_N=$(git ls-remote --tags origin 2>/dev/null \
+              | awk '{print $2}' \
+              | sed -e 's|refs/tags/||' -e 's|\^{}||' \
+              | awk -v p="$PREFIX" 'index($0, p) == 1 { s = substr($0, length(p) + 1); if (s ~ /^[0-9]+$/) print s }' \
+              | sort -n | uniq | tail -1) || true
+
+            if [ -n "${LATEST_N:-}" ]; then
+              DEPLOY_VERSION="${BASE_VERSION}-${KIND}.${LATEST_N}"
+              echo "  Found ${KIND} tags for v${BASE_VERSION} -- latest is v${DEPLOY_VERSION}"
+            else
+              DEPLOY_VERSION="$BASE_VERSION"
+              echo "  No ${KIND} tags for v${BASE_VERSION} -- using base version v${DEPLOY_VERSION}"
+            fi
+          else
+            echo "::error::Invalid app_source '${INPUT_VERSION}'. Expected X.Y.Z, X.Y.Z-rc.N or X.Y.Z-fix.N."
+            exit 1
+          fi
+
+          # Every other step (branch/ceiling checks, Liquibase, databricks.yml)
+          # keeps using the base version; only tag checkout + artifact use DEPLOY_VERSION.
+          APP_SOURCE="$BASE_VERSION"
+          echo "APP_SOURCE=${APP_SOURCE}" >> "$GITHUB_ENV"
+
+          echo "  APP_SOURCE     : $APP_SOURCE"
+          echo "  DEPLOY_VERSION : $DEPLOY_VERSION"
+          echo "  DEPLOY_TAG     : v${DEPLOY_VERSION}"
+          echo "DEPLOY_VERSION=${DEPLOY_VERSION}"   >> "$GITHUB_ENV"
+          echo "DEPLOY_TAG=v${DEPLOY_VERSION}"      >> "$GITHUB_ENV"
+          echo "deploy_version=${DEPLOY_VERSION}"   >> "$GITHUB_OUTPUT"
+          echo "deploy_tag=v${DEPLOY_VERSION}"      >> "$GITHUB_OUTPUT"
+
+      - name: Resolve environment config
+        shell: bash
+        run: |
+          set -euo pipefail
+          ENV="${{ inputs.target_env }}"
+          DOMAIN=$(jq -r '.Shared.domain'    cicd/pipelines/jobConfigs.json)
+          WORKFLOW=$(jq -r '.Shared.workflow' cicd/pipelines/jobConfigs.json)
+          DB_HOST=$(jq -r --arg env "$ENV" '.[$env]' cicd/pipelines/databricksHosts.json | sed 's|/$||')
+          echo "ENV=$ENV"                     >> "$GITHUB_ENV"
+          echo "DOMAIN=$DOMAIN"               >> "$GITHUB_ENV"
+          echo "WORKFLOW=$WORKFLOW"           >> "$GITHUB_ENV"
+          echo "DB_HOST=$DB_HOST"             >> "$GITHUB_ENV"
+          echo "DATABRICKS_HOST=$DB_HOST"     >> "$GITHUB_ENV"
+          echo "ENV:$ENV  DOMAIN:$DOMAIN  WORKFLOW:$WORKFLOW  DB_HOST:$DB_HOST"
+          if ! command -v terraform >/dev/null 2>&1; then
+            echo "::error::Terraform is not installed on the runner image."
+            exit 1
+          fi
+          TERRAFORM_BIN="$(command -v terraform)"
+          TERRAFORM_VERSION="$(terraform version -json 2>/dev/null | jq -r '.terraform_version' 2>/dev/null || terraform version | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')"
+          echo "Terraform binary  : $TERRAFORM_BIN"
+          echo "Terraform version : $TERRAFORM_VERSION"
+          echo "DATABRICKS_TF_EXEC_PATH=$TERRAFORM_BIN"   >> "$GITHUB_ENV"
+          echo "DATABRICKS_TF_VERSION=$TERRAFORM_VERSION" >> "$GITHUB_ENV"
+
+      - name: Resolve Databricks secret context
+        id: databricks_context
+        shell: bash
+        run: |
+          set -euo pipefail
+          DOMAIN_UPPER=$(jq -er '.Shared.domain' cicd/pipelines/jobConfigs.json | tr '[:lower:]' '[:upper:]')
+          ENV_UPPER=$(echo "${{ inputs.target_env }}" | tr '[:lower:]' '[:upper:]')
+          echo "domain_upper=$DOMAIN_UPPER" >> "$GITHUB_OUTPUT"
+          echo "env_upper=$ENV_UPPER"       >> "$GITHUB_OUTPUT"
+          echo "Using Databricks secret prefix: EDH_DBXWF_${DOMAIN_UPPER}_${ENV_UPPER}_*"
+
+      - name: Configure Databricks
+        uses: qcom-it-627/edh-platform-github-action-template/.github/actions/configure-databricks@v1.0.25
+        with:
+          target_env: ${{ inputs.target_env }}
+          profile: DEFAULT
+        env:
+          DATABRICKS_CLIENT_ID:     ${{ secrets[format('EDH_DBXWF_{0}_{1}_CLIENT_ID',     steps.databricks_context.outputs.domain_upper, steps.databricks_context.outputs.env_upper)] }}
+          DATABRICKS_CLIENT_SECRET: ${{ secrets[format('EDH_DBXWF_{0}_{1}_CLIENT_SECRET', steps.databricks_context.outputs.domain_upper, steps.databricks_context.outputs.env_upper)] }}
+
+      - name: Configure AWS Credentials via Role Chaining
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.EDH_ARTIFACT_AWS_DENG_ROLE_ARN }}
+          role-chaining: false
+          aws-region: us-west-2
+
+      - name: Checkout tag v${{ env.DEPLOY_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APP_TAG="${DEPLOY_TAG}"
+
+          echo ""
+          echo "  Checkout Tag"
+          echo "  APP_SOURCE     : $APP_SOURCE"
+          echo "  DEPLOY_VERSION : $DEPLOY_VERSION"
+          echo "  APP_TAG        : $APP_TAG"
+          echo ""
+
+          echo "  Fetching tags from remote..."
+          git fetch --tags --force origin
+
+          if ! git tag --list | grep -qx "$APP_TAG"; then
+            echo "::error:: Tag '$APP_TAG' not found after fetch."
+            echo "::error::   APP_SOURCE : $APP_SOURCE"
+            echo "::error::   APP_TAG    : $APP_TAG"
+            echo "::error::   Available tags:"
+            git tag --list | grep '^v' | sort -V | tail -10 | while read -r t; do
+              echo "::error::     - $t"
+            done
+            exit 1
+          fi
+
+          echo "  Tag '$APP_TAG' found -- checking out..."
+          git checkout "tags/${APP_TAG}"
+
+          echo ""
+          echo "   Checkout details "
+          echo "  Tag        : $APP_TAG"
+          echo "  Commit SHA : $(git rev-parse HEAD)"
+          echo "  Commit msg : $(git log -1 --pretty=format:'%s')"
+          echo "  Commit date: $(git log -1 --pretty=format:'%ci')"
+          echo "  Author     : $(git log -1 --pretty=format:'%an <%ae>')"
+          echo "  "
+          echo ""
+          echo "   Successfully checked out tag '$APP_TAG'"
+
+      - name: Retrieve Databricks Asset Bundle from S3
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUNDLE_NAME="${WORKFLOW}-dab-${DEPLOY_VERSION}.zip"
+          [ -n "${BUNDLE_NAME:-}" ] || { echo "ERROR: could not resolve bundle name"; exit 1; }
+          S3_URI="s3://${ARTIFACT_STORE_BUCKET}/${DOMAIN}/${WORKFLOW}/${BUNDLE_NAME}"
+          echo "Downloading: $S3_URI"
+          mkdir -p tmp
+          aws s3 cp "$S3_URI" "tmp/${BUNDLE_NAME}" --region "$AWS_REGION"
+          unzip -o "tmp/${BUNDLE_NAME}"
+          rm "tmp/${BUNDLE_NAME}"
+          echo "Bundle extracted: $BUNDLE_NAME"
+
+      - name: Patch databricks.yml placeholders
+        shell: bash
+        run: |
+          set -euo pipefail
+          BRANCH_NAME="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
+          FOLDER_BRANCH_NAME=$(echo "$BRANCH_NAME" | tr '/' '_')
+          MODI_BRANCH_NAME=$(echo "$BRANCH_NAME" | sed 's|.*/||')
+          sed -i \
+            -e "s|VERSION_TAG|${APP_SOURCE}|g" \
+            -e "s|%%%BRANCH_NAME%%%|${BRANCH_NAME}|g" \
+            -e "s|%%%FOLDER_BRANCH_NAME%%%|${FOLDER_BRANCH_NAME}|g" \
+            -e "s|%%%MODI_BRANCH_NAME%%%|${MODI_BRANCH_NAME}|g" \
+            databricks.yml
+          echo "databricks.yml patched (app_source=${APP_SOURCE})"
+
+      # A cancelled or crashed deploy leaves <state_path>/deploy.lock behind, and every later
+      # deploy then fails with "Failed to acquire deployment lock".
+      #   lock older than LOCK_MAX_AGE_SEC -> treated as stale, deleted
+      #   lock newer                       -> wait until it is LOCK_MAX_AGE_SEC old, then delete it if it is still there
+      - name: Clear stale deploy lock
+        shell: bash
+        env:
+          LOCK_MAX_AGE_SEC: '360'
+        run: |
+          set -euo pipefail
+          TARGET="${{ inputs.target_env }}"
+          [ "${{ inputs.dry_run }}" != "true" ] || { echo "DRY RUN -- skipping lock check."; exit 0; }
+
+          VALIDATE_JSON=$(databricks bundle validate -t "$TARGET" -o json)
+          STATE_PATH=$(echo "$VALIDATE_JSON" | jq -r '.workspace.state_path // empty')
+          if [ -z "$STATE_PATH" ]; then
+            ROOT_PATH=$(echo "$VALIDATE_JSON" | jq -r '.workspace.root_path // empty')
+            [ -n "$ROOT_PATH" ] || { echo "::error::Could not resolve workspace.state_path or root_path."; exit 1; }
+            STATE_PATH="${ROOT_PATH}/state"
+          fi
+          LOCK_FILE="${STATE_PATH}/deploy.lock"
+          echo "Lock file path : $LOCK_FILE"
+
+          # Returns 0 and sets LOCK_JSON if the lock exists, 1 if it does not.
+          # Any other error (auth, network) fails the step instead of being read as "no lock".
+          check_lock() {
+            local out rc=0
+            out=$(databricks workspace get-status "$LOCK_FILE" -o json -t "$TARGET" 2>&1) || rc=$?
+            if [ "$rc" -eq 0 ]; then LOCK_JSON="$out"; return 0; fi
+            if echo "$out" | grep -qiE "doesn.?t exist|does not exist|RESOURCE_DOES_NOT_EXIST|not found|no such file"; then return 1; fi
+            echo "::error::Could not check $LOCK_FILE: $out"
+            exit 1
+          }
+
+          if ! check_lock; then
+            echo "No deploy.lock found -- proceeding with deploy."
+            exit 0
+          fi
+
+          # created_at / modified_at are epoch milliseconds
+          LOCK_MS=$(echo "$LOCK_JSON" | jq -r '((.created_at // .modified_at // 0) | floor)')
+          LOCK_TS=$(( LOCK_MS / 1000 ))
+          NOW=$(date +%s)
+          if [ "$LOCK_TS" -le 0 ]; then
+            echo "::warning::deploy.lock has no timestamp -- treating it as recent."
+            AGE=0
+          else
+            AGE=$(( NOW - LOCK_TS ))
+            echo "deploy.lock created : $(date -u -d "@${LOCK_TS}" '+%Y-%m-%d %H:%M:%S UTC')"
+          fi
+          echo "Current time        : $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          echo "Lock age            : ${AGE}s (stale after ${LOCK_MAX_AGE_SEC}s)"
+
+          if [ "$AGE" -gt "$LOCK_MAX_AGE_SEC" ]; then
+            echo "Lock is older than ${LOCK_MAX_AGE_SEC}s -- treating it as stale and deleting it."
+            databricks workspace delete "$LOCK_FILE" -t "$TARGET"
+            echo "deploy.lock deleted."
+            exit 0
+          fi
+
+          WAIT_SEC=$(( LOCK_MAX_AGE_SEC - AGE + 1 ))
+          echo "Lock is recent -- another deploy may be running. Waiting ${WAIT_SEC}s until the lock is ${LOCK_MAX_AGE_SEC}s old..."
+          sleep "$WAIT_SEC"
+
+          if check_lock; then
+            echo "deploy.lock still present after ${LOCK_MAX_AGE_SEC}s -- deleting it."
+            databricks workspace delete "$LOCK_FILE" -t "$TARGET"
+            echo "deploy.lock deleted."
+          else
+            echo "deploy.lock was released -- proceeding with deploy."
+          fi
+
+      - name: Deploy Databricks Asset Bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARGET="${{ inputs.target_env }}"
+          DEBUG_MODE="${{ inputs.debug_mode }}"
+          FORCE_DEPLOY="${{ inputs.dab_force_deploy }}"
+          [ "${{ inputs.dry_run }}" != "true" ] || { echo "DRY RUN -- skipping."; exit 0; }
+          DEPLOY_FLAGS="-t $TARGET --auto-approve"
+          [ "$DEBUG_MODE"   == "true" ] && DEPLOY_FLAGS="--debug $DEPLOY_FLAGS"
+          [ "$FORCE_DEPLOY" == "true" ] && DEPLOY_FLAGS="--force $DEPLOY_FLAGS"
+          echo "Running: databricks bundle deploy $DEPLOY_FLAGS"
+          databricks bundle deploy $DEPLOY_FLAGS
+          echo "Bundle deployment successful"
+          APP_NAME=$(jq -r '.Shared.dbx_app_name // empty' cicd/pipelines/jobConfigs.json)
+          if [ -n "$APP_NAME" ]; then
+            APP_RESOURCE=$(jq -r '.Shared.dbx_app_resource_name' cicd/pipelines/jobConfigs.json)
+            [ "$TARGET" == "local" ] && APP_NAME="local-${APP_NAME}"
+            export BUNDLE_VAR_app_name="$APP_NAME"
+            RUN_FLAGS="-t $TARGET"
+            [ "$DEBUG_MODE" == "true" ] && RUN_FLAGS="--debug $RUN_FLAGS"
+            databricks bundle run "$APP_RESOURCE" $RUN_FLAGS
+            echo "App '$APP_RESOURCE' started successfully"
+          fi
+
+      - name: Deployment summary
+        if: always()
+        shell: bash
+        env:
+          JOB_STATUS:     ${{ job.status }}
+          TARGET_ENV:     ${{ inputs.target_env }}
+          INPUT_SOURCE:   ${{ inputs.app_source }}
+          DRY_RUN:        ${{ inputs.dry_run }}
+          FORCE_DEPLOY:   ${{ inputs.dab_force_deploy }}
+          CHAIN_ENV:      ${{ inputs.chain_env }}
+          TRIGGER_BRANCH: ${{ github.ref_name }}
+          ACTOR:          ${{ github.actor }}
+          RUN_URL:        ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          DEPLOYED_SHA="n/a"
+          if git rev-parse HEAD >/dev/null 2>&1; then
+            DEPLOYED_SHA=$(git rev-parse --short HEAD)
+          fi
+
+          if [[ "$DRY_RUN" == "true" ]]; then
+            MODE="DRY RUN (nothing deployed)"
+          else
+            MODE="LIVE"
+          fi
+
+          echo ""
+          echo "=================================================================="
+          echo "  Genie Deploy Pipeline -- Summary"
+          echo "=================================================================="
+          echo "  Status           : $JOB_STATUS"
+          echo "  Mode             : $MODE"
+          echo "  Target Env       : $TARGET_ENV"
+          echo "  Host             : ${DB_HOST:-n/a}"
+          echo "  Trigger Branch   : $TRIGGER_BRANCH"
+          echo "  Triggered By     : $ACTOR"
+          [[ -z "${APPROVED_BY:-}" ]] || echo "  Approved By      : $APPROVED_BY"
+          echo "  ------------------------------------------------------------"
+          echo "  Input app_source : ${INPUT_SOURCE:-<empty>}"
+          echo "  App Source       : ${APP_SOURCE:-n/a}"
+          echo "  Deployed Version : ${DEPLOY_VERSION:-n/a}"
+          echo "  Deployed Tag     : ${DEPLOY_TAG:-n/a}"
+          echo "  Commit           : $DEPLOYED_SHA"
+          echo "  Artifact         : ${WORKFLOW:-n/a}-dab-${DEPLOY_VERSION:-n/a}.zip"
+          echo "  ------------------------------------------------------------"
+          echo "  DAB Force Deploy : $FORCE_DEPLOY"
+          echo "  Chain Env        : ${CHAIN_ENV:-NONE}"
+          echo "  Run URL          : $RUN_URL"
+          echo "=================================================================="
+
+          # Same summary on the GitHub job summary page
+          {
+            echo "## Genie Deploy Pipeline -- Summary"
+            echo ""
+            echo "| Item | Value |"
+            echo "|---|---|"
+            echo "| Status | $JOB_STATUS |"
+            echo "| Mode | $MODE |"
+            echo "| Target Env | $TARGET_ENV |"
+            echo "| Host | ${DB_HOST:-n/a} |"
+            echo "| Trigger Branch | $TRIGGER_BRANCH |"
+            echo "| Triggered By | $ACTOR |"
+            [[ -z "${APPROVED_BY:-}" ]] || echo "| Approved By | $APPROVED_BY |"
+            echo "| Input app_source | ${INPUT_SOURCE:-<empty>} |"
+            echo "| App Source | ${APP_SOURCE:-n/a} |"
+            echo "| Deployed Version | ${DEPLOY_VERSION:-n/a} |"
+            echo "| Deployed Tag | ${DEPLOY_TAG:-n/a} |"
+            echo "| Commit | $DEPLOYED_SHA |"
+            echo "| Artifact | ${WORKFLOW:-n/a}-dab-${DEPLOY_VERSION:-n/a}.zip |"
+            echo "| DAB Force Deploy | $FORCE_DEPLOY |"
+            echo "| Chain Env | ${CHAIN_ENV:-NONE} |"
+            echo "| Run | [${GITHUB_RUN_ID}]($RUN_URL) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Chain deploy -> ${{ inputs.chain_env }}
+        if: inputs.chain_env != '' && inputs.chain_env != 'NONE'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.actions.createWorkflowDispatch({
+              owner:       context.repo.owner,
+              repo:        context.repo.repo,
+              workflow_id: 'genie-deploy-pipeline.yml',
+              ref:         context.ref,
+              inputs: {
+                target_env:       '${{ inputs.chain_env }}',
+                app_source:       process.env.DEPLOY_VERSION || process.env.APP_SOURCE,
+                dry_run:          '${{ inputs.dry_run }}',
+                debug_mode:       '${{ inputs.debug_mode }}',
+                dab_force_deploy: '${{ inputs.dab_force_deploy }}',
+                chain_env:        'NONE'
+              }
+            });
+            console.log(`Chain deploy dispatched to ${{ inputs.chain_env }} with app_source: ${process.env.DEPLOY_VERSION || process.env.APP_SOURCE}`);

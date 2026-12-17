@@ -1,0 +1,316 @@
+name: Validate Version
+description: |
+  Validates branch and version compliance:
+    - Check 0: SNAPSHOT versions only allowed on develop and feature/*
+    - Check 1: Tag policy (develop and feature/* fail once the version has an rc/final tag; release/bugfix/hotfix/main are exempt; release/* fails once the final vX.Y.Z tag exists)
+    - Check 2: Release branch format and major.minor.patch version match
+        Expected release branch format: release/vMAJOR.MINOR.PATCH  (example: release/v1.3.1)
+        APP_VERSION must equal the branch version exactly (release/v1.3.1 -> APP_VERSION=1.3.1).
+        Not allowed: release/1.3.1 (no 'v'), release/v1.3 (two parts), release/v1.3.1-rc (suffix).
+    - Check 3: hotfix/* APP_VERSION must equal APP_VERSION in main's application.properties
+
+inputs:
+  github_token:
+    description: GitHub token for git operations
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  app_version:
+    description: Cleaned APP_VERSION (without -SNAPSHOT)
+    value: ${{ steps.validate.outputs.app_version }}
+  app_tag:
+    description: Git tag derived from APP_VERSION e.g. v1.1.0
+    value: ${{ steps.validate.outputs.app_tag }}
+  artifact_version:
+    description: Version used for artifact publishing and tagging (X.Y.Z-rc.N, X.Y.Z or X.Y.Z-fix.N)
+    value: ${{ steps.validate.outputs.artifact_version }}
+  artifact_tag:
+    description: Git tag created by Version Code, e.g. v1.0.0-rc.1, v1.0.0 or v1.0.0-fix.1
+    value: ${{ steps.validate.outputs.artifact_tag }}
+  tag_exists:
+    description: Whether the artifact tag already points to this commit, so publish and tag are skipped (true/false)
+    value: ${{ steps.validate.outputs.tag_exists }}
+  is_snapshot:
+    description: Whether the version is a SNAPSHOT (true/false)
+    value: ${{ steps.validate.outputs.is_snapshot }}
+  has_release_branches:
+    description: Whether any active release branches exist (true/false)
+    value: ${{ steps.validate.outputs.has_release_branches }}
+
+runs:
+  using: composite
+  steps:
+    - name: Validate Branch and Version
+      id: validate
+      shell: bash
+      run: |
+        set -euo pipefail
+        BRANCH_NAME="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
+        echo "BRANCH_NAME : $BRANCH_NAME"
+        echo "APP_VERSION : $APP_VERSION"
+
+        # -- Base app version/tag and artifact-only version/tag ---------------
+        APP_VERSION_CLEAN="${APP_VERSION%-SNAPSHOT}"
+        APP_TAG="v${APP_VERSION_CLEAN}"
+        ARTIFACT_VERSION="$APP_VERSION_CLEAN"
+        ARTIFACT_TAG="$APP_TAG"
+
+        # -- SNAPSHOT flag -----------------------------------------------------
+        if [[ "$APP_VERSION" =~ -SNAPSHOT$ ]]; then
+          echo "is_snapshot=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "is_snapshot=false" >> "$GITHUB_OUTPUT"
+        fi
+
+        # ======================================================================
+        # Check 0: SNAPSHOT only allowed on develop and feature/*
+        # ======================================================================
+        echo ""
+        echo "------------------------------------------------------------------"
+        echo "[Check 0] SNAPSHOT version policy"
+        echo "------------------------------------------------------------------"
+        if [[ "$APP_VERSION" =~ -SNAPSHOT$ ]]; then
+          if [[ "$BRANCH_NAME" != "develop" && ! "$BRANCH_NAME" =~ ^feature/ ]]; then
+            echo "::error::[FAILED] BUILD FAILED - SNAPSHOT versions are not allowed on this branch"
+            echo "::error::  Branch      : $BRANCH_NAME"
+            echo "::error::  APP_VERSION : $APP_VERSION"
+            echo "::error::  SNAPSHOT versions are only allowed on 'develop' and 'feature/*' branches."
+            echo "::error::  Please remove the -SNAPSHOT suffix from APP_VERSION in application.properties."
+            echo "::error::  Example: APP_VERSION=${APP_VERSION%-SNAPSHOT}"
+            exit 1
+          fi
+          echo "[Check 0] [OK] SNAPSHOT version '$APP_VERSION' is allowed on branch '$BRANCH_NAME'."
+        else
+          echo "[Check 0] [OK] Non-SNAPSHOT version '$APP_VERSION' -- no restriction."
+        fi
+
+        # ======================================================================
+        # Check 1: Tag policy
+        #   develop            -> vX.Y.Z-rc.1 once per version; once vX.Y.Z or any vX.Y.Z-rc.N exists
+        #                         the build FAILS (increase APP_VERSION), same as feature/*.
+        #   release/*          -> vX.Y.Z-rc.N   (skipped when HEAD already has an rc tag);
+        #                         FAILS once the final vX.Y.Z tag exists (version already released)
+        #   main               -> vX.Y.Z        (final, from release/*)
+        #                      -> vX.Y.Z-fix.N  (hotfix: vX.Y.Z already on another commit)
+        #   feature/*          -> FAILS once vX.Y.Z or any vX.Y.Z-rc.N exists (same rule as develop)
+        #   bugfix/*, hotfix/* -> never publish or tag
+        # ======================================================================
+        echo ""
+        echo "------------------------------------------------------------------"
+        echo "[Check 1] Tag policy"
+        echo "------------------------------------------------------------------"
+        HEAD_SHA=$(git rev-parse HEAD)
+        REMOTE_TAGS=$(git ls-remote --tags origin 2>/dev/null || true)
+        EXISTING_TAGS=$(echo "$REMOTE_TAGS" | awk '{print $2}' | sed -e 's|refs/tags/||' -e 's|\^{}||' | sort -u)
+        TAG_EXISTS="false"
+
+        # Commit a tag points to (peeled SHA for annotated tags)
+        tag_sha() {
+          echo "$REMOTE_TAGS" | awk -v t="refs/tags/$1" \
+            '$2 == t"^{}" { peeled=$1 } $2 == t { base=$1 } END { print (peeled != "" ? peeled : base) }'
+        }
+
+        # Sets ARTIFACT_VERSION / ARTIFACT_TAG / TAG_EXISTS for vBASE-<kind>.N
+        resolve_suffixed() {
+          local kind="$1" prefix="v${APP_VERSION_CLEAN}-$1." n max=0 nums
+          nums=$(echo "$EXISTING_TAGS" | awk -v p="$prefix" \
+            'index($0, p) == 1 { s = substr($0, length(p) + 1); if (s ~ /^[0-9]+$/) print s }' | sort -n)
+          for n in $nums; do
+            n=$((10#$n))
+            if [[ "$(tag_sha "${prefix}${n}")" == "$HEAD_SHA" ]]; then
+              ARTIFACT_VERSION="${APP_VERSION_CLEAN}-${kind}.${n}"
+              ARTIFACT_TAG="v${ARTIFACT_VERSION}"
+              TAG_EXISTS="true"
+              echo "[Check 1] [WARNING]  Tag '$ARTIFACT_TAG' already points to this commit -- publish steps will be skipped."
+              return 0
+            fi
+            if (( n > max )); then max=$n; fi
+          done
+          ARTIFACT_VERSION="${APP_VERSION_CLEAN}-${kind}.$((max + 1))"
+          ARTIFACT_TAG="v${ARTIFACT_VERSION}"
+          TAG_EXISTS="false"
+          echo "[Check 1] [OK] Next ${kind} tag for ${APP_VERSION_CLEAN} is '$ARTIFACT_TAG'."
+        }
+
+        FINAL_TAG_SHA=$(tag_sha "$APP_TAG")
+        RC_TAGS=$(echo "$EXISTING_TAGS" | awk -v p="v${APP_VERSION_CLEAN}-rc." \
+          'index($0, p) == 1 { s = substr($0, length(p) + 1); if (s ~ /^[0-9]+$/) print $0 }' | sort -V)
+
+        if [[ "$BRANCH_NAME" == "develop" || "$BRANCH_NAME" =~ ^feature/ ]]; then
+          # -- develop / feature -> a version that already has a release or rc tag is used up.
+          # -- Fails on ANY later build (new commit or re-run) until APP_VERSION is increased.
+          if [[ -n "$FINAL_TAG_SHA" || -n "$RC_TAGS" ]]; then
+            echo "::error::[FAILED] BUILD FAILED - version ${APP_VERSION_CLEAN} is already tagged."
+            echo "::error::  Branch      : $BRANCH_NAME"
+            echo "::error::  APP_VERSION : $APP_VERSION"
+            [[ -z "$FINAL_TAG_SHA" ]] || echo "::error::  Release tag : $APP_TAG"
+            echo "$RC_TAGS" | while read -r t; do [[ -z "$t" ]] || echo "::error::  RC tag      : $t"; done
+            echo "::error::  '$BRANCH_NAME' must always use a NEW version once a tag exists for it."
+            echo "::error::  Please increase APP_VERSION in application.properties."
+            # if [[ "$APP_VERSION_CLEAN" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+            #   echo "::error::  Example: APP_VERSION=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((10#${BASH_REMATCH[3]} + 1))"
+            # fi
+            exit 1
+          fi
+
+          if [[ "$BRANCH_NAME" == "develop" && ! "$APP_VERSION" =~ -SNAPSHOT$ ]]; then
+            resolve_suffixed rc
+          elif [[ "$APP_VERSION" =~ -SNAPSHOT$ ]]; then
+            echo "[Check 1] [OK] SNAPSHOT version -- no tag will be created."
+          else
+            echo "[Check 1] [OK] No release or rc tag exists for '${APP_VERSION_CLEAN}' -- branch may proceed."
+          fi
+        elif [[ "$BRANCH_NAME" =~ ^release/ ]]; then
+          # -- release -> rc tag, same commit as an existing rc tag => skip.
+          # -- FAILS once the final vX.Y.Z tag exists: that version is already released.
+          if [[ -n "$FINAL_TAG_SHA" ]]; then
+            echo "::error::[FAILED] BUILD FAILED - Tag '$APP_TAG' already exists on remote."
+            echo "::error::  Branch      : $BRANCH_NAME"
+            echo "::error::  APP_VERSION : $APP_VERSION"
+            echo "::error::  Version ${APP_VERSION_CLEAN} is already released, so this release branch cannot be built again."
+            echo "::error::  Create a new release branch for the next version (release/vX.Y.Z)"
+            echo "::error::  and set the same X.Y.Z as APP_VERSION in application.properties."
+            if [[ "$APP_VERSION_CLEAN" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+              NEXT_V="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.$((10#${BASH_REMATCH[3]} + 1))"
+              echo "::error::  Example: branch release/v${NEXT_V} with APP_VERSION=${NEXT_V}"
+            fi
+            exit 1
+          fi
+          resolve_suffixed rc
+
+        elif [[ "$BRANCH_NAME" == "main" ]]; then
+          # -- main -> final tag, or fix tag when the final tag is on another commit --
+          if [[ -z "$FINAL_TAG_SHA" ]]; then
+            echo "[Check 1] [OK] Tag '$APP_TAG' does not exist -- final release."
+          elif [[ "$FINAL_TAG_SHA" == "$HEAD_SHA" ]]; then
+            TAG_EXISTS="true"
+            echo "[Check 1] [WARNING]  Tag '$APP_TAG' already points to this commit -- publish steps will be skipped."
+          else
+            echo "[Check 1] Tag '$APP_TAG' exists on a different commit -- hotfix."
+            resolve_suffixed fix
+          fi
+
+        else
+          # -- bugfix / hotfix -> never publish -------------------------------
+          if [[ -n "$FINAL_TAG_SHA" ]]; then
+            TAG_EXISTS="true"
+            echo "[Check 1] [WARNING]  Tag '$APP_TAG' already exists -- publish steps will be skipped."
+          else
+            echo "[Check 1] [OK] Branch '$BRANCH_NAME' never publishes or tags."
+          fi
+        fi
+        echo "tag_exists=${TAG_EXISTS}" >> "$GITHUB_OUTPUT"
+        # ======================================================================
+        # Check 2: Release branch format & major.minor.patch version match
+        #   Expected branch format : release/vMAJOR.MINOR.PATCH   e.g. release/v1.3.1
+        #   APP_VERSION must equal MAJOR.MINOR.PATCH of the branch name (1.3.1)
+        # ======================================================================
+        echo ""
+        echo "------------------------------------------------------------------"
+        echo "[Check 2] Release branch format and version match"
+        echo "------------------------------------------------------------------"
+        if [[ "$BRANCH_NAME" =~ ^release/ ]]; then
+          if [[ ! "$BRANCH_NAME" =~ ^release/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::[FAILED] Invalid release branch name format: $BRANCH_NAME"
+            echo "::error::   Expected format: release/vMAJOR.MINOR.PATCH  (example: release/v1.3.1)"
+            echo "::error::   The name must start with 'release/v' followed by three numbers: X.Y.Z"
+            echo "::error::   APP_VERSION must then be the same X.Y.Z (release/v1.3.1 -> APP_VERSION=1.3.1)."
+            exit 1
+          fi
+          BRANCH_VERSION=$(echo "$BRANCH_NAME" | sed 's|^release/v||')
+          echo "[Check 2] Branch version extracted: $BRANCH_VERSION"
+          BRANCH_MAJOR=$(echo "$BRANCH_VERSION" | cut -d'.' -f1)
+          BRANCH_MINOR=$(echo "$BRANCH_VERSION" | cut -d'.' -f2)
+          BRANCH_PATCH=$(echo "$BRANCH_VERSION" | cut -d'.' -f3)
+          APP_MAJOR=$(echo "$APP_VERSION_CLEAN"  | cut -d'.' -f1)
+          APP_MINOR=$(echo "$APP_VERSION_CLEAN"  | cut -d'.' -f2)
+          APP_PATCH=$(echo "$APP_VERSION_CLEAN"  | cut -d'.' -f3)
+          echo "[Check 2] Branch major.minor.patch : ${BRANCH_MAJOR}.${BRANCH_MINOR}.${BRANCH_PATCH}"
+          echo "[Check 2] App    major.minor.patch : ${APP_MAJOR}.${APP_MINOR}.${APP_PATCH}"
+          if [[ "$BRANCH_MAJOR" != "$APP_MAJOR" || "$BRANCH_MINOR" != "$APP_MINOR" || "$BRANCH_PATCH" != "$APP_PATCH" ]]; then
+            echo "::error::[FAILED] Release branch version mismatch:"
+            echo "::error::   Branch version : ${BRANCH_MAJOR}.${BRANCH_MINOR}.${BRANCH_PATCH}  (from branch release/v${BRANCH_VERSION})"
+            echo "::error::   APP_VERSION    : $APP_VERSION"
+            echo "::error::   Major, minor and patch must all match the release branch."
+            echo "::error::   Expected APP_VERSION to be ${BRANCH_MAJOR}.${BRANCH_MINOR}.${BRANCH_PATCH}"
+            exit 1
+          fi
+          echo "[Check 2] [OK] Release branch version (${BRANCH_MAJOR}.${BRANCH_MINOR}.${BRANCH_PATCH}) matches APP_VERSION ($APP_VERSION)."
+        else
+          echo "[Check 2] Branch '$BRANCH_NAME' does not require format/version check -- skipping."
+        fi
+
+        # ======================================================================
+        # Check 3: Hotfix version must match main
+        #   hotfix/* -> APP_VERSION in this branch's application.properties must be
+        #               identical to APP_VERSION in origin/main's application.properties
+        #               (a hotfix patches the released version, it never changes it)
+        # ======================================================================
+        echo ""
+        echo "------------------------------------------------------------------"
+        echo "[Check 3] Hotfix version must match main"
+        echo "------------------------------------------------------------------"
+        if [[ "$BRANCH_NAME" =~ ^hotfix/ ]]; then
+          if ! git rev-parse --verify --quiet "refs/remotes/origin/main" >/dev/null; then
+            git fetch --no-tags --quiet origin "+refs/heads/main:refs/remotes/origin/main" 2>/dev/null || true
+          fi
+          if ! git rev-parse --verify --quiet "refs/remotes/origin/main" >/dev/null; then
+            echo "::error::[FAILED] Cannot read the 'main' branch to compare the hotfix version."
+            echo "::error::   Branch : $BRANCH_NAME"
+            echo "::error::   Make sure 'main' exists on the remote and the checkout can fetch it."
+            exit 1
+          fi
+          MAIN_PROPS=$(git show "origin/main:application.properties" 2>/dev/null || true)
+          if [[ -z "$MAIN_PROPS" ]]; then
+            echo "::error::[FAILED] application.properties was not found on 'main'."
+            echo "::error::   Branch : $BRANCH_NAME"
+            exit 1
+          fi
+          MAIN_APP_VERSION=$(echo "$MAIN_PROPS" | grep '^APP_VERSION=' | head -1 | cut -d'=' -f2 | tr -d '[:space:]' || true)
+          if [[ -z "$MAIN_APP_VERSION" ]]; then
+            echo "::error::[FAILED] APP_VERSION was not found in application.properties on 'main'."
+            echo "::error::   Branch : $BRANCH_NAME"
+            exit 1
+          fi
+          HOTFIX_APP_VERSION=$(echo "$APP_VERSION" | tr -d '[:space:]')
+          echo "[Check 3] main   APP_VERSION : $MAIN_APP_VERSION"
+          echo "[Check 3] hotfix APP_VERSION : $HOTFIX_APP_VERSION"
+          if [[ "$HOTFIX_APP_VERSION" != "$MAIN_APP_VERSION" ]]; then
+            echo "::error::[FAILED] BUILD FAILED - hotfix APP_VERSION does not match main."
+            echo "::error::   Branch                 : $BRANCH_NAME"
+            echo "::error::   hotfix APP_VERSION     : $HOTFIX_APP_VERSION"
+            echo "::error::   main APP_VERSION       : $MAIN_APP_VERSION"
+            echo "::error::   A hotfix patches the version released on main and must not change it."
+            echo "::error::   Please set APP_VERSION=${MAIN_APP_VERSION} in application.properties on this branch."
+            exit 1
+          fi
+          echo "[Check 3] [OK] Hotfix APP_VERSION ($HOTFIX_APP_VERSION) matches main."
+        else
+          echo "[Check 3] Branch '$BRANCH_NAME' is not a hotfix branch -- skipping."
+        fi
+
+        # -- Deprecated output retained for compatibility ----------------------
+        # Old checks 3-6 (release floor / release-branch scan / exact-match / minor-increment)
+        # were intentionally removed.
+        echo "has_release_branches=false" >> "$GITHUB_OUTPUT"
+
+        # -- Final outputs ----------------------------------------------------
+        echo "app_version=${APP_VERSION_CLEAN}"     >> "$GITHUB_OUTPUT"
+        echo "app_tag=${APP_TAG}"                   >> "$GITHUB_OUTPUT"
+        echo "artifact_version=${ARTIFACT_VERSION}" >> "$GITHUB_OUTPUT"
+        echo "artifact_tag=${ARTIFACT_TAG}"         >> "$GITHUB_OUTPUT"
+
+        echo ""
+        echo "=================================================================="
+        echo "[OK] All version checks passed."
+        echo "   Branch               : $BRANCH_NAME"
+        echo "   APP_VERSION          : $APP_VERSION"
+        echo "   APP_VERSION_CLEAN    : $APP_VERSION_CLEAN"
+        echo "   APP_TAG              : $APP_TAG"
+        echo "   ARTIFACT_VERSION     : $ARTIFACT_VERSION"
+        echo "   ARTIFACT_TAG         : $ARTIFACT_TAG"
+        echo "   IS_SNAPSHOT          : $(grep 'is_snapshot' $GITHUB_OUTPUT | cut -d= -f2)"
+        echo "   TAG_EXISTS           : $(grep 'tag_exists' $GITHUB_OUTPUT | cut -d= -f2)"
+        echo "   HAS_RELEASE_BRANCHES : $(grep 'has_release_branches' $GITHUB_OUTPUT | cut -d= -f2)"
+        echo "=================================================================="

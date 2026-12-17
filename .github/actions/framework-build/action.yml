@@ -1,0 +1,100 @@
+name: Framework Build
+description: |
+  Bundles three framework-specific build steps into a single composite action:
+    - Step 1: Setup Framework Environment  -- stamps VERSION_NUMBER into pyproject.toml, setup.py, and notebooks
+    - Step 2: Build Framework Wheel        -- builds the Python wheel and copies it to whl/ and smoke test dirs
+    - Step 3: Run Unit Tests               -- activates venv and runs pytest against tests/unit_tests
+
+inputs:
+  app_version:
+    description: Application version (APP_VERSION from application.properties, e.g. 1.2.3)
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Setup Framework Environment
+      id: setup-framework-environment
+      shell: bash
+      run: |
+        set -e
+        set -x
+        VERSION="${{ inputs.app_version }}"
+        CONFIG_PATH="./pyproject.toml"
+        SETUP_PATH="./setup.py"
+        NOTEBOOK_PATH="src/notebooks/"
+        # Set project version number
+        echo "Updating version number in pyproject.toml..."
+        sed -i -e "s|VERSION_NUMBER|${VERSION}|g" "$CONFIG_PATH"
+        # Set project version number
+        echo "Updating version number in setup.py..."
+        sed -i -e "s|VERSION_NUMBER|${VERSION}|g" "$SETUP_PATH"
+        # Set project version number
+        echo "Updating version number in notebooks..."
+        find "$NOTEBOOK_PATH" -type f -exec sed -i "s|VERSION_NUMBER|${VERSION}|g" {} +
+
+    - name: Setup Python Virtual Environment
+      id: setup-venv
+      shell: bash
+      run: |
+        set -e
+        set -x
+        echo "Creating virtual environment at build_env/..."
+        python3 -m venv build_env
+        source build_env/bin/activate
+        pip install --upgrade pip
+        # Install build dependencies if requirements file exists
+        if [ -f "requirements-build.txt" ]; then
+          echo "Installing from requirements-build.txt..."
+          pip install -r requirements-build.txt
+        elif [ -f "requirements.txt" ]; then
+          echo "Installing from requirements.txt..."
+          pip install -r requirements.txt
+        fi
+        # Install package in editable mode if setup.py or pyproject.toml exists
+        if [ -f "setup.py" ] || [ -f "pyproject.toml" ]; then
+          echo "Installing package in editable mode..."
+          pip install -e .
+        fi
+        echo "Virtual environment ready."
+
+    - name: Build Framework Wheel
+      id: build-framework-wheel
+      shell: bash
+      run: |
+        set -e
+        set -x
+        FRAMEWORK_NAME=$(jq -r '.Shared.framework_name' cicd/pipelines/jobConfigs.json)
+        VERSION="${{ inputs.app_version }}"
+        echo "FRAMEWORK_NAME : $FRAMEWORK_NAME"
+        echo "VERSION        : $VERSION"
+        mkdir -p whl/
+        mkdir -p tests/smoke_tests/whl/
+        mkdir -p tests/smoke_tests/src/notebooks/
+        WHEEL_FILE_NAME="${FRAMEWORK_NAME}-${VERSION}-py3-none-any.whl"
+        WHEEL_PATH="dist/${WHEEL_FILE_NAME}"
+        GENERIC_NOTEBOOK_PATH="src/notebooks/"
+        # Activate virtual environment
+        source build_env/bin/activate
+        # Build wheel
+        echo "Building wheel file..."
+        make build
+        # Move assets into validation DAB
+        SMOKE_TEST_NOTEBOOK_DIR="tests/smoke_tests/src/notebooks/"
+        SMOKE_TEST_WHL_DIR="tests/smoke_tests/whl/"
+        ## Copy framework wheel to smoke test whl dir
+        cp "$WHEEL_PATH" "$SMOKE_TEST_WHL_DIR"
+        ## Copy framework wheel to project whl dir
+        cp "$WHEEL_PATH" whl/
+        echo "Wheel built and copied: $WHEEL_FILE_NAME"
+
+    - name: Run Unit Tests
+      id: run-unit-tests
+      shell: bash
+      run: |
+        set -e
+        set -x
+        # Activate virtual environment
+        source build_env/bin/activate
+        # Run unit tests
+        pytest tests/unit_tests -v -n 1 --reruns 2 --reruns-delay 5

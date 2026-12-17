@@ -1,0 +1,21 @@
+name: Configure Databricks
+description: Configure Databricks host and credentials from caller repository jobConfigs.json/databricksHosts.json
+
+inputs:
+  target_env:
+    required: true
+    description: Target environment such as sbx, dev, tst, stg, or prd
+  profile:
+    required: false
+    default: DEFAULT
+    description: Databricks CLI profile name
+
+runs:
+  using: composite
+  steps:
+    - name: Configure Databricks
+      shell: bash
+      env:
+        TARGET_ENV: ${{ inputs.target_env }}
+        DATABRICKS_PROFILE: ${{ inputs.profile }}
+      run: bash "${GITHUB_ACTION_PATH}/common.sh"

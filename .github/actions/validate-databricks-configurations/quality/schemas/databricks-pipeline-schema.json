@@ -1,0 +1,126 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Databricks DLT Pipeline Schema",
+  "description": "Validates required fields and structure for Databricks Delta Live Tables pipeline definitions",
+  "type": "object",
+  "required": ["resources"],
+  "properties": {
+    "resources": {
+      "type": "object",
+      "required": ["pipelines"],
+      "properties": {
+        "pipelines": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "$ref": "#/definitions/pipeline"
+          }
+        }
+      },
+      "errorMessage": {
+        "required": {
+          "pipelines": "Missing 'pipelines' under resources. At least one pipeline must be defined."
+        }
+      }
+    }
+  },
+  "definitions": {
+    "pipeline": {
+      "type": "object",
+      "required": ["name", "catalog", "libraries"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[a-z][a-z0-9_]*$",
+          "errorMessage": "Pipeline 'name' must be lowercase with underscores only, no spaces or special characters. Example: pipeline_data_deng_drr_platinum"
+        },
+        "target": {
+          "type": "string",
+          "minLength": 1,
+          "errorMessage": "Pipeline 'target' must be a non-empty string. It defines the target schema/database for the pipeline output. Example: platinum_insights"
+        },
+        "schema": {
+          "type": "string",
+          "minLength": 1,
+          "errorMessage": "Pipeline 'schema' must be a non-empty string. It defines the output schema for the pipeline. Example: platinum_insights"
+        },
+        "catalog": {
+          "type": "string",
+          "minLength": 1,
+          "errorMessage": "Pipeline 'catalog' is required. It defines the Unity Catalog where pipeline data will be stored. Example: enterprise_${var.env}"
+        },
+        "libraries": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/definitions/library"
+          },
+          "errorMessage": "Pipeline 'libraries' must be defined with at least one notebook or file reference."
+        },
+        "configuration": {
+          "type": "object",
+          "errorMessage": "Pipeline 'configuration' must be an object (key-value pairs). Example: { pipeline.env: ${var.env} }"
+        },
+        "development": {
+          "type": "boolean",
+          "errorMessage": "Pipeline 'development' must be a boolean (true or false). Example: false"
+        },
+        "photon": {
+          "type": "boolean",
+          "errorMessage": "Pipeline 'photon' must be a boolean (true or false). Example: true"
+        },
+        "serverless": {
+          "type": "boolean",
+          "errorMessage": "Pipeline 'serverless' must be a boolean (true or false). Example: true"
+        }
+      },
+      "errorMessage": {
+        "required": {
+          "name": "Pipeline is missing a 'name'. Every pipeline must have a name defined. Example: pipeline_data_deng_drr_platinum",
+          "catalog": "Pipeline is missing a 'catalog'. Define the Unity Catalog for this pipeline. Example: enterprise_${var.env}",
+          "libraries": "Pipeline is missing 'libraries'. At least one notebook or file library must be referenced."
+        }
+      }
+    },
+    "library": {
+      "type": "object",
+      "minProperties": 1,
+      "properties": {
+        "notebook": {
+          "type": "object",
+          "required": ["path"],
+          "properties": {
+            "path": {
+              "type": "string",
+              "minLength": 1,
+              "errorMessage": "Notebook library is missing a 'path'. Provide the path to the notebook. Example: ../src/notebooks/my_notebook.py"
+            }
+          },
+          "errorMessage": {
+            "required": {
+              "path": "Notebook library is missing a 'path'. Provide the path to the notebook. Example: ../src/notebooks/my_notebook.py"
+            }
+          }
+        },
+        "file": {
+          "type": "object",
+          "required": ["path"],
+          "properties": {
+            "path": {
+              "type": "string",
+              "minLength": 1,
+              "errorMessage": "File library is missing a 'path'. Provide the path to the SQL or Python file. Example: ${workspace.root_path}/files/src/sql/platinum/ddl_mv/drr_mv.sql"
+            }
+          },
+          "errorMessage": {
+            "required": {
+              "path": "File library is missing a 'path'. Provide the path to the SQL or Python file. Example: ${workspace.root_path}/files/src/sql/platinum/ddl_mv/drr_mv.sql"
+            }
+          }
+        }
+      },
+      "errorMessage": "Each library entry must define either a 'notebook' or 'file' with a valid path."
+    }
+  }
+}

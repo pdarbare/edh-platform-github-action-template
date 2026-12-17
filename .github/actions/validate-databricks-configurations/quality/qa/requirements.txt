@@ -1,0 +1,6 @@
+# layer c2 and layer c3 read the repository working copy only. nothing here talks to a
+# cluster, a warehouse or the network.
+pyyaml
+# layer c4 reads the write target of a raw sql file. the shared pattern is the primary
+# reader and this is the second one, so a target counts as unreadable only when both fail.
+sqlglot

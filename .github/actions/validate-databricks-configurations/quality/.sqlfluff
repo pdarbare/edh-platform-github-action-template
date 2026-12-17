@@ -1,0 +1,27 @@
+[sqlfluff]
+dialect = sparksql
+# Use placeholder templater to handle Databricks-style single-brace variables e.g. {env}
+# Jinja templater only supports {{ }} and cannot parse {env} — causing PRS violations
+templater = placeholder
+
+# Only enforce the rules relevant to this project
+# CP01 - Keywords must be uppercase (formerly L010)
+# ST06 - SELECT wildcard column ordering (formerly L034/L036)
+# LT01 - Trailing whitespace and spacing (formerly L001, L005, L006)
+# LT02 - Indentation (formerly L002, L003, L004) — excluded, indentation style varies by file
+rules = CP01,ST06
+
+[sqlfluff:templater:placeholder]
+# Match Databricks-style {variable} single-brace placeholders.
+# sqlfluff has no built-in param_style for single braces - the 12 it ships are
+# colon, colon_optional_quotes, colon_nospaces, numeric_colon, pyformat, dollar,
+# dollar_surround, flyway_var, question_mark, numeric_dollar, percent, ampersand
+# (sqlfluff/core/templaters/placeholder.py, KNOWN_STYLES). Anything else raises
+# ValueError before a single file is linted, so bind a regex instead.
+# The lookarounds keep dbt jinja {{ ... }} out of the match.
+param_regex = (?<!\{)\{(?P<param_name>\w+)\}(?!\})
+env = dev
+
+[sqlfluff:rules:capitalisation.keywords]
+# Keywords must be uppercase
+capitalisation_policy = upper
