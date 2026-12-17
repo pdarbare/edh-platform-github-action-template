@@ -40,6 +40,8 @@ runs:
     - name: SonarQube Scan -- run
       if: steps.sonar-prep.outputs.reachable == 'true'
       uses: sonarsource/sonarqube-scan-action@v6
+      with:
+        args: ${{ steps.sonar-prep.outputs.scanner_args }}
       env:
         SONAR_HOST_URL: ${{ inputs.sonar_host_url }}
         SONAR_ORGANIZATION: ${{ inputs.sonar_organization }}

@@ -87,7 +87,10 @@ fi
 
 # -- Build API URL -------------------------------------------------
 echo ""
-if [[ "${EVENT_NAME}" == "pull_request" ]]; then
+if [[ "${SONAR_ANALYZE_MAIN:-}" == "true" ]]; then
+  API_URL="${SONAR_HOST_URL}/api/qualitygates/project_status?projectKey=${SONAR_PROJECT_KEY}${ORG_QUERY}"
+  echo "  API mode : Main branch (free plan cannot read non-main branch results)"
+elif [[ "${EVENT_NAME}" == "pull_request" ]]; then
   PR_NUMBER="${PR_NUMBER}"
   API_URL="${SONAR_HOST_URL}/api/qualitygates/project_status?projectKey=${SONAR_PROJECT_KEY}&pullRequest=${PR_NUMBER}${ORG_QUERY}"
   echo "  API mode : Pull Request (#${PR_NUMBER})"
@@ -100,9 +103,11 @@ fi
 echo "  API URL  : $API_URL"
 
 # -- Fetch quality gate status -------------------------------------
-QG_RESPONSE=$(curl -fsSL \
+QG_HTTP=$(curl -sS -o /tmp/sonar-qg.json -w "%{http_code}" \
   -H "Authorization: Bearer ${SONAR_TOKEN}" \
-  "$API_URL" 2>/dev/null || echo '{}')
+  "$API_URL" || true)
+QG_RESPONSE=$(cat /tmp/sonar-qg.json 2>/dev/null || echo '{}')
+echo "  HTTP status : ${QG_HTTP:-curl-failed}"
 
 # -- Debug: print raw response -------------------------------------
 echo ""

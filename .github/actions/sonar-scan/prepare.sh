@@ -52,6 +52,40 @@ echo "sonar_project_key=${SONAR_PROJECT_KEY}" >> "$GITHUB_OUTPUT"
 # -- Also write to GITHUB_ENV so all subsequent steps can use it ---
 echo "SONAR_PROJECT_KEY=${SONAR_PROJECT_KEY}" >> "$GITHUB_ENV"
 
+# SonarQube Cloud Free can analyze a feature branch, but it refuses to return
+# that branch's quality gate. Analyze the project main branch instead so the
+# gate can be read. Paid organizations keep normal branch analysis.
+SONAR_ANALYZE_MAIN=false
+SCANNER_ARGS=""
+if [ -n "${SONAR_ORGANIZATION:-}" ]; then
+  ORG_JSON=$(curl -sS --connect-timeout 5 --max-time 8 \
+    -H "Authorization: Bearer ${SONAR_TOKEN}" \
+    "${SONAR_HOST_URL}/api/navigation/organization?organization=${SONAR_ORGANIZATION}" || true)
+  SUBSCRIPTION=$(echo "$ORG_JSON" | jq -r '.organization.subscription // empty' 2>/dev/null || true)
+  echo "Sonar organization subscription: ${SUBSCRIPTION:-unknown}"
+  if [ "$SUBSCRIPTION" != "FREE" ]; then
+    PROBE_BRANCH="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME:-}}"
+    if [ -n "$PROBE_BRANCH" ]; then
+      PROBE_ENCODED=$(printf '%s' "$PROBE_BRANCH" | sed 's|/|%2F|g')
+      PROBE_BODY=$(curl -sS --connect-timeout 5 --max-time 8 \
+        -H "Authorization: Bearer ${SONAR_TOKEN}" \
+        "${SONAR_HOST_URL}/api/qualitygates/project_status?projectKey=${SONAR_PROJECT_KEY}&branch=${PROBE_ENCODED}&organization=${SONAR_ORGANIZATION}" || true)
+      if echo "$PROBE_BODY" | grep -q "not allowed to access data from non main branches"; then
+        SUBSCRIPTION="FREE"
+        echo "Sonar refused non-main branch results for this organization."
+      fi
+    fi
+  fi
+  if [ "$SUBSCRIPTION" = "FREE" ]; then
+    SONAR_ANALYZE_MAIN=true
+    SCANNER_ARGS="-Dsonar.branch.autoconfig.disabled=true"
+    echo "Free plan cannot read non-main branch results. Analyzing the project main branch."
+  fi
+fi
+echo "sonar_analyze_main=${SONAR_ANALYZE_MAIN}" >> "$GITHUB_OUTPUT"
+echo "scanner_args=${SCANNER_ARGS}" >> "$GITHUB_OUTPUT"
+echo "SONAR_ANALYZE_MAIN=${SONAR_ANALYZE_MAIN}" >> "$GITHUB_ENV"
+
 # SonarQube Cloud requires Java 21. The scanner CLI bundles Java 17 and sets
 # JAVA_HOME to that runtime, so JRE provisioning must stay enabled.
 SKIP_JRE_LINE=""
@@ -80,6 +114,9 @@ sonar.yaml.activate=true
 ${SKIP_JRE_LINE}
 ${EXTERNAL_ISSUES_LINE}
 EOF
+if [ "$SONAR_ANALYZE_MAIN" = "true" ]; then
+  echo "sonar.branch.autoconfig.disabled=true" >> sonar-project.properties
+fi
 echo "sonar-project.properties written"
 
 # -- Debug: confirm outputs written --------------------------------
