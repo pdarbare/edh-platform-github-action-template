@@ -1,0 +1,88 @@
+name: Genie Deploy Pipeline
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'Runner set to use'
+        required: false
+        default: 'org-arc-runner-set'
+        type: string
+      app_source:
+        description: 'Version to deploy. Empty = use APP_VERSION from application.properties.'
+        required: false
+        default: ''
+        type: string
+      target_env:
+        description: 'Target environment'
+        required: true
+        default: 'dev'
+        type: choice
+        options: [dev, tst, stg, prd, sbx]
+      chain_env:
+        description: 'Next env to auto-deploy after success (NONE = stop)'
+        required: false
+        default: 'NONE'
+        type: string
+      dry_run:
+        description: 'Dry run -- skip actual deploy'
+        required: false
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
+      debug_mode:
+        description: 'Enable verbose/debug logging'
+        required: false
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
+      dab_force_deploy:
+        description: 'Force DAB re-deploy even if no changes detected'
+        required: false
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
+
+  workflow_call:
+    inputs:
+      runner:
+        required: false
+        type: string
+        default: org-arc-runner-set
+      app_source:
+        required: false
+        type: string
+        default: ''
+      target_env:
+        required: true
+        type: string
+      chain_env:
+        required: false
+        type: string
+        default: NONE
+      dry_run:
+        required: false
+        type: string
+        default: 'false'
+      debug_mode:
+        required: false
+        type: string
+        default: 'false'
+      dab_force_deploy:
+        required: false
+        type: string
+        default: 'false'
+
+jobs:
+  deploy:
+    uses: pdarbare/edh-platform-github-action-template/.github/workflows/dbx-deploy-pipeline.yml@refactor/unified-dbx-cicd
+    with:
+      asset_type: genie
+      runner: ${{ inputs.runner }}
+      app_source: ${{ inputs.app_source }}
+      target_env: ${{ inputs.target_env }}
+      chain_env: ${{ inputs.chain_env }}
+      dry_run: ${{ inputs.dry_run }}
+      debug_mode: ${{ inputs.debug_mode }}
+      dab_force_deploy: ${{ inputs.dab_force_deploy }}
+      liquibase_action: skip
+    secrets: inherit

@@ -2,7 +2,14 @@
 
 This repository provides shared CI/CD actions for Databricks assets.
 
-Set `asset_type` to one of: `databricks`, `dashboard`, `genie`, or `app`.
+Application repos call a thin wrapper for their asset type. The wrapper then runs the shared build or deploy pipeline.
+
+| Asset type | What it deploys | Build wrapper | Deploy wrapper |
+|---|---|---|---|
+| `databricks` | Jobs, notebooks, DLT, Liquibase schemas | `databricks-build-pipeline.yml` | `databricks-deploy-pipeline.yml` |
+| `dashboard` | Databricks dashboards | `dashboard-build-pipeline.yml` | `dashboard-deploy-pipeline.yml` |
+| `genie` | Databricks Genie spaces | `genie-build-pipeline.yml` | `genie-deploy-pipeline.yml` |
+| `app` | Databricks Apps | `app-build-pipeline.yml` | `app-deploy-pipeline.yml` |
 
 ## Shared actions
 
@@ -20,11 +27,11 @@ Each action is defined by its `action.yml`. Application repositories call these 
 
 An application repo needs two caller files. After that, a small YAML change, commit, and push starts the pipeline.
 
-Replace `<asset>` with `databricks`, `dashboard`, `genie`, or `app`.
+Replace `<asset>` with `databricks`, `dashboard`, `genie`, or `app`. Call the matching wrapper, not `dbx-build-pipeline.yml` or `dbx-deploy-pipeline.yml`.
 
 ### 1. Add the build caller
 
-Create `.github/workflows/dbx-build.yml` in the application repo:
+Create `.github/workflows/<asset>-build.yml` in the application repo. This example is for a Databricks job:
 
 ```yaml
 name: Build
@@ -44,9 +51,8 @@ on:
 
 jobs:
   build:
-    uses: pdarbare/edh-platform-github-action-template/.github/workflows/dbx-build-pipeline.yml@refactor/unified-dbx-cicd
+    uses: pdarbare/edh-platform-github-action-template/.github/workflows/databricks-build-pipeline.yml@refactor/unified-dbx-cicd
     with:
-      asset_type: databricks
       runner: org-arc-runner-set
       destroy_dab: ${{ inputs.DESTROY_DAB || false }}
       target_env: dev
@@ -56,7 +62,7 @@ jobs:
 
 ### 2. Add the deploy caller
 
-Create `.github/workflows/dbx-deploy-pipeline.yml` in the application repo. Keep this filename so chained deploys can start it.
+Create `.github/workflows/<asset>-deploy-pipeline.yml` in the application repo. Keep this filename so chained deploys can start it. This example is for a Databricks job:
 
 ```yaml
 name: Deploy
@@ -107,9 +113,8 @@ on:
 
 jobs:
   deploy:
-    uses: pdarbare/edh-platform-github-action-template/.github/workflows/dbx-deploy-pipeline.yml@refactor/unified-dbx-cicd
+    uses: pdarbare/edh-platform-github-action-template/.github/workflows/databricks-deploy-pipeline.yml@refactor/unified-dbx-cicd
     with:
-      asset_type: databricks
       runner: ${{ inputs.runner }}
       app_source: ${{ inputs.app_source }}
       target_env: ${{ inputs.target_env }}

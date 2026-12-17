@@ -2,7 +2,7 @@
 
 This document explains the two ways to trigger the pipelines in this repository -- **automatically via branch push** and **manually via the GitHub Actions UI**.
 
-The same branch and promotion rules apply to all four Databricks assets: `databricks`, `dashboard`, `genie`, and `app`. Application repos pass `asset_type`. See [README.md](../README.md) for the caller setup and a job YAML change example.
+The same branch and promotion rules apply to all four Databricks assets: `databricks`, `dashboard`, `genie`, and `app`. Application repos call the matching wrapper, such as `databricks-build-pipeline.yml`. See [README.md](../README.md) for the caller setup and a job YAML change example.
 
 ---
 

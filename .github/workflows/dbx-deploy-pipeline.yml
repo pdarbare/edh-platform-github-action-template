@@ -360,7 +360,7 @@ jobs:
           ASSET_TYPE: ${{ inputs.asset_type }}
         with:
           script: |
-            const workflowId = 'dbx-deploy-pipeline.yml';
+            const workflowId = `${process.env.ASSET_TYPE}-deploy-pipeline.yml`;
             const inputs = {
                 target_env:       '${{ inputs.chain_env }}',
                 app_source:       process.env.DEPLOY_VERSION || process.env.APP_SOURCE,
